@@ -1,0 +1,8 @@
+//! The GUI's look and pages (the Bluetooth side lives in the `peats` library).
+
+pub mod app_icon;
+pub mod demo;
+pub mod icons;
+pub mod pages;
+pub mod theme;
+pub mod widgets;
