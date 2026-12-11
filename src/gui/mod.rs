@@ -5,4 +5,5 @@ pub mod demo;
 pub mod icons;
 pub mod pages;
 pub mod theme;
+pub mod updates;
 pub mod widgets;

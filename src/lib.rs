@@ -10,6 +10,8 @@ pub mod controller;
 pub mod device;
 #[cfg(windows)]
 pub mod transport;
+#[cfg(windows)]
+pub mod update;
 
 /// `AABBCCDDEEFF` as `AA:BB:CC:DD:EE:FF`.
 pub fn format_address(address: u64) -> String {

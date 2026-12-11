@@ -15,6 +15,7 @@ pub const TOUCH_POINTER: &str = "\u{E7C9}";
 pub const VOLUME: &str = "\u{E767}";
 pub const AUDIO: &str = "\u{E8D6}";
 pub const REFRESH: &str = "\u{E72C}";
+pub const UPDATE: &str = "\u{E895}";
 pub const GAME: &str = "\u{E7FC}";
 pub const RINGER: &str = "\u{EA8F}";
 pub const CANCEL: &str = "\u{E711}";

@@ -18,6 +18,8 @@
 //!   fit             run a fit test through the Controller (plays a test tone: wear the earbuds)
 //!   services        list the RFCOMM services of the device
 //!   devices         list the paired Air6 Pro earbuds
+//!   update-check    show the newest release on GitHub (`SOUNDPEATS_UPDATE_URL` replaces the API address)
+//!   update-download download the newest release's installer and check its SHA-256 (does not run it)
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -44,6 +46,9 @@ fn main() -> ExitCode {
     }
     let verb = args.first().cloned().unwrap_or_else(|| "status".into());
 
+    if verb == "update-check" || verb == "update-download" {
+        return update(verb == "update-download");
+    }
     if verb == "devices" {
         return match transport::paired_devices() {
             Ok(list) if list.is_empty() => {
@@ -584,6 +589,33 @@ fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
 fn usage(msg: &str) -> ExitCode {
     eprintln!("{msg}\nusage: peats-cli [--ble] [--addr XX:XX:XX:XX:XX:XX] [-v] status|scan|get <id>|anc <mode>|set <id> <hex> [<id>]|raw <vendor> <cmd> [<hex>] [<ms>]|listen <sec>|reboot ...|services|devices");
     ExitCode::from(2)
+}
+
+/// `update-check` / `update-download`: the steps the GUI's updater takes, without running the
+/// installer.
+fn update(download: bool) -> ExitCode {
+    use peats::update::{self, Version};
+    println!("this program: {}", Version::current());
+    let release = match update::latest() {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            println!("no release yet");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => return fail(e),
+    };
+    let newer = release.version > Version::current();
+    println!("newest release: {} ({})", release.version, if newer { "newer" } else { "not newer" });
+    println!("  page      {}", release.page_url);
+    println!("  installer {}", release.installer_url);
+    println!("  checksum  {}", release.checksum_url);
+    if download {
+        match update::download(&release) {
+            Ok(path) => println!("downloaded and verified: {}", path.display()),
+            Err(e) => return fail(e),
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn fail(e: peats::Error) -> ExitCode {

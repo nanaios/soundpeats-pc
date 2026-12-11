@@ -86,9 +86,9 @@ impl App {
         }
     }
 
-    /// Progress, errors, and (outside the home page) a missing connection.
+    /// Updates, progress, errors, and (outside the home page) a missing connection.
     fn info_bars(&mut self, ui: &mut Ui) {
-        let mut shown = false;
+        let mut shown = self.update_bar(ui);
         if let Some(n) = self.notice.clone() {
             widgets::info_bar(ui, Severity::Info, true, "", &n, false, |_| {});
             shown = true;
@@ -788,6 +788,8 @@ impl App {
                 theme::caption("SOUNDPEATS 公式 Android アプリの通信を解析して作った、非公式の Windows 用アプリです。").color(p.text_secondary),
             );
         });
+        ui.add_space(4.0);
+        self.update_card(ui);
 
         section(ui, "表示名について");
         card(ui, |ui| {

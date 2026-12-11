@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, Shadow, Stroke, StrokeKind, Theme};
 use gui::pages::Page;
 use gui::theme::{self, Palette};
+use gui::updates::Updater;
 use gui::widgets::{self, Kind};
 use gui::{demo, icons};
 use peats::controller::{Command, Connection, Controller, Event};
@@ -71,6 +72,8 @@ pub(crate) struct App {
     started: Instant,
     /// `SOUNDPEATS_SCREENSHOT` debug mode (see `screenshot.rs`).
     shot: Option<Shot>,
+    /// Update check and installation (see `gui/updates.rs`).
+    updater: Updater,
 }
 
 struct Shot {
@@ -102,7 +105,8 @@ impl App {
         let ctl = Controller::spawn(None, move || wake.request_repaint());
         let link = LinkKind::Ble;
         // SOUNDPEATS_DEMO (see gui/demo.rs): 1 = connected with made-up values,
-        // disconnected, busy (progress, an error, ringing, fit test running), confirm (a dialog).
+        // disconnected, busy (progress, an error, ringing, fit test running), confirm (a dialog),
+        // update (a newer release is available).
         let demo = std::env::var("SOUNDPEATS_DEMO").ok();
         let (conn, mut state, updated) = match demo.as_deref() {
             Some("disconnected") => (Connection::Disconnected, DeviceState::default(), None),
@@ -125,6 +129,18 @@ impl App {
             }
             _ => {}
         }
+        let shot = std::env::var_os("SOUNDPEATS_SCREENSHOT")
+            .map(|p| Shot { path: p.into(), requested: false, done: Arc::new(AtomicBool::new(false)) });
+        let mut updater = Updater::new();
+        if demo.as_deref() == Some("update") {
+            updater.demo();
+        } else if demo.is_none() && shot.is_none() {
+            // Release builds look for a newer release at start-up. Debug builds only when
+            // SOUNDPEATS_UPDATE_URL points somewhere (for testing the updater).
+            if !cfg!(debug_assertions) || std::env::var_os("SOUNDPEATS_UPDATE_URL").is_some() {
+                updater.check(&ctx, false);
+            }
+        }
         App {
             ctl,
             link,
@@ -141,8 +157,8 @@ impl App {
             prompt_drag: None,
             demo: demo.is_some(),
             started: Instant::now(),
-            shot: std::env::var_os("SOUNDPEATS_SCREENSHOT")
-                .map(|p| Shot { path: p.into(), requested: false, done: Arc::new(AtomicBool::new(false)) }),
+            shot,
+            updater,
         }
     }
 
@@ -321,6 +337,10 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_events();
+        if self.updater.poll() {
+            // The installer replaces the exe and starts the app again.
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         let ctx = ui.ctx().clone();
         let p = match ctx.theme() {
             Theme::Dark => Palette::dark(self.accents.0),

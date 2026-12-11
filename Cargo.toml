@@ -15,6 +15,10 @@ path = "src/lib.rs"
 name = "peats-cli"
 path = "src/bin/peats-cli.rs"
 
+[build-dependencies]
+# Icon and version information in the exe (build.rs).
+embed-resource = "3"
+
 [dependencies]
 # Default features pull in `egui_system_font_provider`; Japanese glyphs are loaded from
 # C:\Windows\Fonts at startup instead (see src/gui/theme.rs).
@@ -29,6 +33,13 @@ windows = { version = "0.62", features = [
     "Devices_Bluetooth_GenericAttributeProfile",
     # Finding the paired earbuds.
     "Devices_Enumeration",
+    # Updates (src/update.rs): HTTP, JSON and SHA-256 through WinRT.
+    "Data_Json",
+    "Security_Cryptography",
+    "Security_Cryptography_Core",
+    "Web_Http",
+    "Web_Http_Filters",
+    "Web_Http_Headers",
     "Networking",
     "Networking_Sockets",
     "Storage_Streams",
