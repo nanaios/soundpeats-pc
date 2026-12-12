@@ -2,7 +2,7 @@
 name = "soundpeats-pc"
 version = "0.2.0"
 edition = "2024"
-description = "Unofficial Windows app to control SOUNDPEATS Air6 Pro earbuds"
+description = "Unofficial Windows app to control SOUNDPEATS earbuds"
 license = "MIT"
 repository = "https://github.com/nanaios/soundpeats-pc"
 publish = false
@@ -36,6 +36,8 @@ windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Collections",
     "Devices_Bluetooth",
+    # Finding the LE address of earbuds built by QCY.
+    "Devices_Bluetooth_Advertisement",
     "Devices_Bluetooth_Rfcomm",
     "Devices_Bluetooth_GenericAttributeProfile",
     # Finding the paired earbuds.

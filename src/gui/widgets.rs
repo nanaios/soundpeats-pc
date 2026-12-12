@@ -332,8 +332,9 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
 
 // --- Slider -------------------------------------------------------------------------------
 
-/// Windows slider: thin rail filled with the accent color up to a round thumb.
-pub fn slider(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, step: f32, width: f32) -> Response {
+/// Windows slider: thin rail filled with the accent color from `origin` (the start of the range,
+/// or e.g. its middle) to a round thumb.
+pub fn slider(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, step: f32, width: f32, origin: f32) -> Response {
     let p = Palette::of(ui.ctx());
     let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click_and_drag());
     let rail = Rect::from_center_size(rect.center(), vec2(width - 20.0, 4.0));
@@ -370,11 +371,12 @@ pub fn slider(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, step: f3
     resp.widget_info(|| WidgetInfo::slider(ui.is_enabled(), v as f64, ""));
 
     if ui.is_rect_visible(rect) {
-        let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
-        let x = rail.left() + t * rail.width();
+        let at = |v: f32| rail.left() + ((v - lo) / (hi - lo)).clamp(0.0, 1.0) * rail.width();
+        let (x, from) = (at(v), at(origin));
         let painter = ui.painter();
         painter.rect_filled(rail, CornerRadius::same(2), p.strong);
-        painter.rect_filled(Rect::from_min_max(rail.min, pos2(x, rail.max.y)), CornerRadius::same(2), p.accent);
+        let filled = Rect::from_min_max(pos2(x.min(from), rail.min.y), pos2(x.max(from), rail.max.y));
+        painter.rect_filled(filled, CornerRadius::same(2), p.accent);
         let center = pos2(x, rail.center().y);
         painter.circle(center, 10.0, p.control, Stroke::new(1.0, p.control_stroke));
         let inner = if resp.is_pointer_button_down_on() {
@@ -728,20 +730,20 @@ mod tests {
     fn slider_follows_the_pointer() {
         let mut h = Harness::new();
         let mut v = 0.0;
-        let rect = h.frame(vec![], |ui| slider(ui, &mut v, 0.0..=100.0, 1.0, 220.0).rect);
+        let rect = h.frame(vec![], |ui| slider(ui, &mut v, 0.0..=100.0, 1.0, 220.0, 0.0).rect);
         // The rail runs from 10 px inside the left edge to 10 px inside the right edge.
         let at = |t: f32| pos2(rect.left() + 10.0 + t * 200.0, rect.center().y);
         h.frame(vec![moved(at(0.25)), button(at(0.25), true)], |ui| {
-            slider(ui, &mut v, 0.0..=100.0, 1.0, 220.0);
+            slider(ui, &mut v, 0.0..=100.0, 1.0, 220.0, 0.0);
         });
         assert_eq!(v, 25.0);
         for t in [0.4, 0.6, 0.75] {
             h.frame(vec![moved(at(t))], |ui| {
-                slider(ui, &mut v, 0.0..=100.0, 1.0, 220.0);
+                slider(ui, &mut v, 0.0..=100.0, 1.0, 220.0, 0.0);
             });
         }
         let r = h.frame(vec![button(at(0.75), false)], |ui| {
-            let r = slider(ui, &mut v, 0.0..=100.0, 1.0, 220.0);
+            let r = slider(ui, &mut v, 0.0..=100.0, 1.0, 220.0, 0.0);
             (r.drag_stopped(), r.dragged())
         });
         assert_eq!(v, 75.0);

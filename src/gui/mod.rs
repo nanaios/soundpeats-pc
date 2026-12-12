@@ -4,6 +4,8 @@ pub mod app_icon;
 pub mod demo;
 pub mod icons;
 pub mod pages;
+#[cfg(test)]
+mod tests;
 pub mod theme;
 pub mod updates;
 pub mod widgets;

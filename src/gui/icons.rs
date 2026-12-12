@@ -25,6 +25,11 @@ pub const DEVICES: &str = "\u{E772}";
 pub const MUSIC_NOTE: &str = "\u{EC4F}";
 pub const LINK: &str = "\u{E71B}";
 pub const PLAY: &str = "\u{E768}";
+pub const MOVIES: &str = "\u{E8B2}";
+pub const LIGHTBULB: &str = "\u{EA80}";
+pub const POWER: &str = "\u{E7E8}";
+pub const LOCK: &str = "\u{E72E}";
+pub const COPY: &str = "\u{E8C8}";
 
 /// Battery0 … Battery10.
 const BATTERY: [&str; 11] = [

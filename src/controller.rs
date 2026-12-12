@@ -1,89 +1,83 @@
-//! Background thread that owns the Bluetooth connection. The GUI sends [`Command`]s and
-//! receives [`Event`]s, so WinRT calls (some take seconds) never block drawing.
+//! Background thread that owns the connection to the earbuds. The GUI sends [`Command`]s and
+//! receives [`Event`]s, so Bluetooth calls (some take seconds) never block drawing.
+//!
+//! The GUI shows a change as soon as it sends it. A state drawn up before the change arrived
+//! here would make it jump back for a moment, so changes are counted on both sides and such a
+//! state is dropped; the one that follows the change takes its place.
 
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::device::{DEFAULT_TIMEOUT, Device};
-use crate::proto::{Frame, NoiseControl, cmd, qtil};
-use crate::state::{BATTERY_QUERIES, DeviceState, EQ_QUERIES, STATE_QUERIES};
-use crate::transport::LinkKind;
+use crate::driver::{Connector, Driver, Earbuds, Problem};
+use crate::feature::Setting;
+use crate::link::{LinkChoice, LinkKind};
+use crate::model::Model;
+use crate::report;
+use crate::state::DeviceState;
 
 /// The earbuds do not push battery levels, so they are polled.
 const BATTERY_POLL: Duration = Duration::from_secs(60);
-/// How long to listen after a setter before reading the value back.
-const SETTLE: Duration = Duration::from_millis(400);
-
-/// After a setting that reboots the earbuds: first reconnect attempt, then the pause between
-/// attempts. The app waits for the device in a similar way ("Waiting for device to reconnect").
-const RESTART_FIRST_WAIT: Duration = Duration::from_secs(6);
-const RESTART_RETRY_WAIT: Duration = Duration::from_secs(4);
+/// How long to listen for notifications between two looks at the commands.
+const LISTEN: Duration = Duration::from_millis(100);
+/// Attempts to connect again after the earbuds restarted.
 const RESTART_ATTEMPTS: u32 = 8;
-
-/// Fit test: the result counts once no newer one came for this long; give up when nothing
-/// came at all.
-const FIT_SETTLE: Duration = Duration::from_secs(1);
-const FIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub enum Command {
-    Connect(LinkKind),
+    /// Without an address: the earbuds used last, or the ones connected to this PC.
+    Connect { address: Option<u64>, link: LinkChoice },
     Disconnect,
+    /// Read everything again.
     Refresh,
-    SetNoiseControl(NoiseControl),
-    SetAncScene(u8),
-    SetTransparencyScene(u8),
-    SetGameMode(bool),
-    SetWearDetection(bool),
-    SetTouchDisabled(bool),
-    /// `(gesture, action)`, see `proto::gesture_name` / `proto::action_name`.
-    SetKeyMapping(u8, u8),
-    SetLeAudio(bool),
-    /// Reboots the earbuds; the controller reconnects afterwards.
-    SetMultipoint(bool),
-    /// Reboots the earbuds and turns multipoint off; the controller reconnects afterwards.
-    SetLdac(bool),
-    SetDolby(bool),
-    /// Prompt tone volume, 0–100.
-    SetPromptVolume(u8),
-    /// `proto::VOICE_LANGUAGES` code.
-    SetVoiceLanguage(u8),
-    SetDrainage(bool),
-    /// Find the earbuds: make the left or right one ring, or stop it.
-    SetRing { left: bool, on: bool },
-    /// Qualcomm EQ preset (`qtil::PRESET_OFF`, `qtil::PRESET_USER` or a numbered preset).
-    SetEqPreset(u8),
-    /// One band of the Qualcomm user EQ: `(band index, gain in dB)`.
-    SetEqGain(u8, f32),
-    /// Start (true) or stop the fit test. Results arrive as notifications; the controller
-    /// stops the test by itself once they settle.
+    /// Settings that restart the earbuds ([`Model::restarts_after`]) make the controller
+    /// connect again afterwards.
+    Set(Setting),
+    /// Start (true) or stop the fit test.
     FitTest(bool),
+    /// Ask for an [`Event::Report`].
+    Report,
     Shutdown,
+}
+
+impl Command {
+    /// Changes something the GUI shows at once, a setting or the earbuds themselves, so states
+    /// from before are outdated. Always followed by a new state or by the end of the connection.
+    fn is_change(&self) -> bool {
+        matches!(self, Command::Set(_) | Command::FitTest(_) | Command::Connect { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Connection {
     Disconnected,
-    Connecting(LinkKind),
+    Connecting,
     Connected(LinkKind),
 }
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// The earbuds paired with this PC, and which of them is meant by everything else.
+    Earbuds { list: Vec<Earbuds>, current: usize },
+    Model(Model),
     Connection(Connection),
     State(DeviceState),
     /// Something went wrong: a message for the user and, if known, the technical cause.
     Error { message: String, detail: Option<String> },
-    /// Progress message that is not an error (e.g. waiting for the earbuds to reboot).
+    /// Progress message that is not an error (e.g. waiting for the earbuds to restart).
     Notice(String),
-    /// Bluetooth address of the earbuds, once the paired device was found.
-    Address(u64),
+    /// A text about the connected earbuds (see `report`).
+    Report(String),
 }
 
 pub struct Controller {
     commands: Sender<Command>,
-    pub events: Receiver<Event>,
+    /// Events, with the number of changes the thread had taken in by then.
+    events: Receiver<(Event, u64)>,
+    /// Changes sent so far.
+    sent: Cell<u64>,
     done: Receiver<()>,
 }
 
@@ -91,9 +85,8 @@ pub struct Controller {
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 impl Controller {
-    /// `wake` is called after every event (the GUI passes `request_repaint`). Without an
-    /// `address`, the first paired Air6 Pro is looked up when connecting.
-    pub fn spawn(address: Option<u64>, wake: impl Fn() + Send + 'static) -> Self {
+    /// `wake` is called after every event (the GUI passes `request_repaint`).
+    pub fn spawn(connector: Box<dyn Connector>, wake: impl Fn() + Send + 'static) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
@@ -101,57 +94,75 @@ impl Controller {
             .name("bluetooth".into())
             .spawn(move || {
                 let mut w = Worker {
-                    address,
+                    connector,
                     commands: cmd_rx,
+                    queue: VecDeque::new(),
+                    taken: 0,
                     events: ev_tx,
                     wake: Box::new(wake),
-                    dev: None,
-                    kind: LinkKind::Ble,
-                    state: DeviceState::default(),
-                    fit_started: None,
-                    fit_result_at: None,
+                    earbuds: None,
+                    driver: None,
+                    shown: DeviceState::default(),
+                    last_battery: Instant::now(),
                 };
                 w.run();
                 // Drop the link here so the BLE session is released before the process exits;
                 // otherwise Windows refuses a new GATT session for a few seconds.
-                drop(w.dev.take());
+                drop(w.driver.take());
                 let _ = done_tx.send(());
             })
             .expect("spawn bluetooth thread");
-        Controller { commands: cmd_tx, events: ev_rx, done: done_rx }
+        Controller { commands: cmd_tx, events: ev_rx, sent: Cell::new(0), done: done_rx }
     }
 
     pub fn send(&self, c: Command) {
+        self.sent.set(self.sent.get() + u64::from(c.is_change()));
         let _ = self.commands.send(c);
+    }
+
+    /// The next event, if one comes within `wait`.
+    pub fn event(&self, wait: Duration) -> Option<Event> {
+        loop {
+            let (event, taken) = self.events.recv_timeout(wait).ok()?;
+            let outdated = matches!(event, Event::State(_)) && taken < self.sent.get();
+            if !outdated {
+                return Some(event);
+            }
+        }
     }
 }
 
 impl Drop for Controller {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Shutdown);
-        // The thread may be stuck in a slow WinRT call (e.g. connecting); do not wait forever.
+        // The thread may be stuck in a slow Bluetooth call (e.g. connecting); do not wait forever.
         let _ = self.done.recv_timeout(SHUTDOWN_WAIT);
     }
 }
 
+/// The app is closing.
+struct Closing;
+
 struct Worker {
-    /// Earbuds to connect to; `None` until the paired device was found.
-    address: Option<u64>,
+    connector: Box<dyn Connector>,
     commands: Receiver<Command>,
-    events: Sender<Event>,
+    /// Commands that arrived while another one was carried out.
+    queue: VecDeque<Command>,
+    /// Changes that arrived so far.
+    taken: u64,
+    events: Sender<(Event, u64)>,
     wake: Box<dyn Fn() + Send>,
-    dev: Option<Device>,
-    /// Link of the current (or last) connection, reused when reconnecting after a reboot.
-    kind: LinkKind,
-    state: DeviceState,
-    fit_started: Option<Instant>,
-    /// When the last fit test result arrived.
-    fit_result_at: Option<Instant>,
+    /// The earbuds in use, kept while disconnected.
+    earbuds: Option<Earbuds>,
+    driver: Option<Box<dyn Driver>>,
+    /// The state the GUI has.
+    shown: DeviceState,
+    last_battery: Instant,
 }
 
 impl Worker {
     fn emit(&self, e: Event) {
-        let _ = self.events.send(e);
+        let _ = self.events.send((e, self.taken));
         (self.wake)();
     }
 
@@ -160,370 +171,253 @@ impl Worker {
         self.emit(Event::Error { message: message.into(), detail: cause.map(|e| e.to_string()) });
     }
 
-    fn run(&mut self) {
-        let mut last_battery = Instant::now();
-        loop {
-            let next = if self.dev.is_some() {
-                match self.commands.try_recv() {
-                    Ok(c) => Some(c),
-                    Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Disconnected) => return,
-                }
-            } else {
-                match self.commands.recv() {
-                    Ok(c) => Some(c),
-                    Err(_) => return,
-                }
-            };
+    /// The next command, if one comes within `wait`.
+    fn next(&mut self, wait: Duration) -> Result<Option<Command>, Closing> {
+        if let Some(c) = self.queue.pop_front() {
+            return Ok(Some(c));
+        }
+        match self.commands.recv_timeout(wait) {
+            Ok(c) => {
+                self.taken += u64::from(c.is_change());
+                Ok(Some(c))
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(Closing),
+        }
+    }
 
-            if let Some(c) = next {
-                match c {
-                    Command::Shutdown => return,
-                    Command::Connect(kind) => {
-                        self.connect(kind);
-                        last_battery = Instant::now();
+    fn run(&mut self) {
+        loop {
+            // Without a connection there is nothing to do but wait for commands.
+            let wait = if self.driver.is_some() { Duration::ZERO } else { Duration::from_secs(3600) };
+            match self.next(wait) {
+                Ok(None) => {}
+                Ok(Some(c)) => {
+                    if let Err(Closing) = self.handle(c) {
+                        return;
                     }
-                    Command::Disconnect => {
-                        self.dev = None;
-                        self.emit(Event::Connection(Connection::Disconnected));
-                    }
-                    Command::Refresh => {
-                        self.query_all(STATE_QUERIES);
-                        self.query_eq();
-                        if self.dev.is_some() {
-                            self.emit(Event::State(self.state.clone()));
-                        }
-                    }
-                    Command::SetNoiseControl(m) => {
-                        self.set(cmd::SET_NOISE_CANCELLATION_MODE, m as u8, cmd::GET_NOISE_CANCELLATION_MODE)
-                    }
-                    Command::SetAncScene(id) => {
-                        self.set(cmd::SET_NOISE_CANCELLATION_SCENE, id, cmd::GET_NOISE_CANCELLATION_SCENE)
-                    }
-                    Command::SetTransparencyScene(id) => {
-                        self.set(cmd::SET_TRANSPARENCY_SCENE_MODE, id, cmd::GET_TRANSPARENCY_SCENE_MODE)
-                    }
-                    Command::SetGameMode(on) => self.set(cmd::SET_GAME_MODE, on as u8, cmd::GET_GAME_MODE_STATUS),
-                    Command::SetWearDetection(on) => {
-                        self.set(cmd::SET_IN_EAR_DETECTION, on as u8, cmd::GET_IN_EAR_DETECTION_STATUS)
-                    }
-                    Command::SetTouchDisabled(on) => {
-                        self.set(cmd::SET_TOUCH_DISABLE, on as u8, cmd::GET_TOUCH_DISABLE_STATUS)
-                    }
-                    Command::SetKeyMapping(gesture, action) => self.set_bytes(
-                        cmd::SET_CUSTOM_OPERATION_MAPPING,
-                        &[gesture, action],
-                        cmd::GET_CUSTOM_OPERATION_MAPPING,
-                    ),
-                    Command::SetLeAudio(on) => self.set(cmd::SET_LE_AUDIO, on as u8, cmd::GET_LE_AUDIO_STATUS),
-                    Command::SetMultipoint(on) => {
-                        if self.set_and_wait_for_reboot(cmd::SET_1TO2, on as u8) {
-                            return;
-                        }
-                        last_battery = Instant::now();
-                    }
-                    Command::SetLdac(on) => {
-                        if self.set_and_wait_for_reboot(cmd::SET_LDAC, on as u8) {
-                            return;
-                        }
-                        last_battery = Instant::now();
-                    }
-                    Command::SetDolby(on) => self.set(cmd::SET_DOLBY_EFFECT, on as u8, cmd::GET_DOLBY_EFFECT_STATUS),
-                    Command::SetPromptVolume(v) => self.set(cmd::SET_PROMPT_VOLUME, v.min(100), cmd::GET_PROMPT_VOLUME),
-                    Command::SetVoiceLanguage(code) => self.set(cmd::SET_VOICE_LANGUAGE, code, cmd::GET_VOICE_LANGUAGE),
-                    Command::SetDrainage(on) => self.set(cmd::SET_WATER_DRAINAGE, on as u8, cmd::GET_WATER_DRAINAGE_STATUS),
-                    Command::SetRing { left: true, on } => {
-                        self.set(cmd::SET_LEFT_EAR_RING, on as u8, cmd::GET_LEFT_EAR_RING_STATUS)
-                    }
-                    Command::SetRing { left: false, on } => {
-                        self.set(cmd::SET_RIGHT_EAR_RING, on as u8, cmd::GET_RIGHT_EAR_RING_STATUS)
-                    }
-                    Command::SetEqPreset(id) => self.set_eq_preset(id),
-                    Command::SetEqGain(band, db) => self.set_eq_gain(band, db),
-                    Command::FitTest(true) => self.start_fit_test(),
-                    Command::FitTest(false) => self.stop_fit_test(None),
+                }
+                Err(Closing) => return,
+            }
+            // Notifications (touch controls, delayed answers to changes).
+            self.with_driver(|d| d.listen(LISTEN));
+            if self.driver.is_some() && self.last_battery.elapsed() >= BATTERY_POLL {
+                self.with_driver(|d| d.read_battery().map(|()| None));
+                self.last_battery = Instant::now();
+            }
+            self.show_changes();
+        }
+    }
+
+    fn handle(&mut self, c: Command) -> Result<(), Closing> {
+        match c {
+            Command::Shutdown => return Err(Closing),
+            Command::Connect { address, link } => self.connect(address, link),
+            Command::Disconnect => {
+                self.driver = None;
+                self.emit(Event::Connection(Connection::Disconnected));
+            }
+            Command::Refresh => {
+                self.with_driver(|d| d.read_all(&mut |_, _| {}).map(|()| None));
+                self.show();
+            }
+            Command::Set(setting) => {
+                if self.restarts(&setting) {
+                    return self.set_and_reconnect(setting);
+                }
+                self.with_driver(|d| d.set(&setting));
+                // Always report back: the GUI shows the new value already and must be corrected
+                // when the earbuds refuse (e.g. noise cancelling while they sit in the case).
+                self.show();
+            }
+            Command::FitTest(start) => {
+                self.with_driver(|d| d.fit_test(start));
+                self.show();
+            }
+            Command::Report => {
+                let mut text = None;
+                self.with_driver(|d| {
+                    text = Some(report::write(d)?);
+                    Ok(None)
+                });
+                if let Some(text) = text {
+                    self.emit(Event::Report(text));
                 }
             }
+        }
+        Ok(())
+    }
 
-            let Some(dev) = self.dev.as_mut() else { continue };
-            // Notifications (touch controls, delayed answers to setters).
-            let frames = dev.listen(Duration::from_millis(100));
-            let closed = dev.is_closed();
-            self.apply(&frames);
-            if closed {
-                self.lost_link(None);
-            } else if last_battery.elapsed() >= BATTERY_POLL {
-                self.query_all(BATTERY_QUERIES);
-                last_battery = Instant::now();
-            } else {
-                self.check_fit_test();
+    /// Runs something on the connected earbuds; nothing happens without any. If the link is
+    /// gone, so is the driver afterwards.
+    fn with_driver(&mut self, f: impl FnOnce(&mut dyn Driver) -> crate::Result<Option<Problem>>) {
+        let Some(driver) = self.driver.as_mut() else { return };
+        match f(driver.as_mut()) {
+            Ok(None) => {}
+            Ok(Some(Problem::Eq)) => self.fail("イコライザーを変更できませんでした", None),
+            Ok(Some(Problem::FitTest)) => self.fail("フィット感検出を始められませんでした", None),
+            Ok(Some(Problem::NoFitResult)) => self.fail("フィット感を測定できませんでした", None),
+            Err(e) => {
+                self.show_changes();
+                self.driver = None;
+                self.fail("イヤホンとの接続が切れました", Some(e));
+                self.emit(Event::Connection(Connection::Disconnected));
             }
         }
     }
 
-    fn connect(&mut self, kind: LinkKind) {
-        self.dev = None;
-        self.kind = kind;
-        self.state = DeviceState::default();
-        self.emit(Event::Connection(Connection::Connecting(kind)));
-        if self.address.is_none() {
-            match crate::transport::find_paired() {
-                Ok(Some(address)) => {
-                    self.address = Some(address);
-                    self.emit(Event::Address(address));
-                }
-                missing => {
-                    self.fail("イヤホンが見つかりません。Windows の Bluetooth 設定でペアリングしてください", missing.err());
-                    self.emit(Event::Connection(Connection::Disconnected));
-                    return;
+    /// Whether the earbuds restart after this change.
+    fn restarts(&self, setting: &Setting) -> bool {
+        let Setting::Switch(s, _) = *setting else { return false };
+        self.driver.as_ref().is_some_and(|d| d.model().restarts_after(s))
+    }
+
+    /// Sends the state to the GUI. Changes still waiting in line count as done: the GUI shows
+    /// them already.
+    fn show(&mut self) {
+        for c in self.commands.try_iter() {
+            self.taken += u64::from(c.is_change());
+            self.queue.push_back(c);
+        }
+        if let Some(driver) = &self.driver {
+            self.shown = driver.state().clone();
+            let mut state = self.shown.clone();
+            for c in &self.queue {
+                match c {
+                    Command::Set(setting) if !self.restarts(setting) => state.expect(setting),
+                    Command::FitTest(on) => state.fit_testing = *on,
+                    _ => {}
                 }
             }
+            self.emit(Event::State(state));
         }
-        if let Err(e) = self.try_connect() {
+    }
+
+    fn show_changes(&mut self) {
+        if self.driver.as_ref().is_some_and(|d| *d.state() != self.shown) {
+            self.show();
+        }
+    }
+
+    // --- Connecting -------------------------------------------------------------------------
+
+    fn connect(&mut self, address: Option<u64>, link: LinkChoice) {
+        self.driver = None;
+        self.emit(Event::Connection(Connection::Connecting));
+        if let Err((message, cause)) = self.find(address) {
+            self.fail(message, cause);
+            self.emit(Event::Connection(Connection::Disconnected));
+        } else if let Err(e) = self.try_connect(link) {
             self.fail("イヤホンに接続できませんでした。ケースから出して、もう一度接続してください", Some(e));
             self.emit(Event::Connection(Connection::Disconnected));
         }
     }
 
-    fn try_connect(&mut self) -> crate::Result<()> {
-        let Some(address) = self.address else {
-            return crate::err("no earbuds to connect to");
+    /// Looks up the paired earbuds and picks the ones to use: those at `address`, else the
+    /// ones used last, else the ones connected to this PC.
+    fn find(&mut self, address: Option<u64>) -> Result<(), (&'static str, Option<crate::Error>)> {
+        let list = match self.connector.earbuds() {
+            Ok(list) => list,
+            Err(e) if e.is_bluetooth_off() => {
+                return Err(("Bluetooth がオフになっています。Windows の設定でオンにしてください", Some(e)));
+            }
+            Err(e) => return Err(("Bluetooth を使えませんでした", Some(e))),
         };
-        let mut d = Device::connect(address, self.kind)?;
-        // PEATS_TRACE=1: print every chunk sent and received (debugging).
-        if std::env::var_os("PEATS_TRACE").is_some() {
-            let t0 = Instant::now();
-            d.trace = Some(Box::new(move |dir, b| eprintln!("[{:7.3}] {dir} {}", t0.elapsed().as_secs_f32(), crate::proto::hex(b))));
-        }
-        self.dev = Some(d);
-        self.emit(Event::Connection(Connection::Connected(self.kind)));
-        self.query_all(STATE_QUERIES);
-        self.query_eq();
-        self.emit(Event::State(self.state.clone()));
+        let wanted = address.or(self.earbuds.as_ref().map(|e| e.address));
+        let current = list.iter().position(|e| Some(e.address) == wanted).unwrap_or(0);
+        let Some(earbuds) = list.get(current).cloned() else {
+            return Err(("イヤホンが見つかりません。Windows の Bluetooth 設定でペアリングしてください", None));
+        };
+        self.emit(Event::Model(Model::from_name(&earbuds.name)));
+        self.emit(Event::Earbuds { list, current });
+        self.earbuds = Some(earbuds);
         Ok(())
     }
 
-    /// For settings that reboot the earbuds (LDAC, multipoint): send, let go of the link,
-    /// then reconnect once the earbuds are back. Returns true if shutdown was requested meanwhile.
-    fn set_and_wait_for_reboot(&mut self, id: u16, value: u8) -> bool {
-        // The write itself can take several seconds (the earbuds start rebooting before they
-        // acknowledge it), so tell the GUI right away.
+    fn try_connect(&mut self, link: LinkChoice) -> crate::Result<()> {
+        let Some(earbuds) = &self.earbuds else { return crate::err("no earbuds to connect to") };
+        let mut driver = self.connector.open(earbuds, link)?;
+        // Connected once the GUI has something to show; the rest follows a moment later.
+        let kind = driver.link();
+        driver.read_all(&mut |model, state| {
+            self.emit(Event::Model(model.clone()));
+            self.emit(Event::State(state.clone()));
+            self.emit(Event::Connection(Connection::Connected(kind)));
+        })?;
+        self.driver = Some(driver);
+        self.last_battery = Instant::now();
+        self.show();
+        Ok(())
+    }
+
+    /// For settings that restart the earbuds: send, let go of the link, then connect again
+    /// once the earbuds are back.
+    fn set_and_reconnect(&mut self, setting: Setting) -> Result<(), Closing> {
+        let Some(mut driver) = self.driver.take() else { return Ok(()) };
+        // Sending can take several seconds (the earbuds restart before they acknowledge it), so
+        // tell the GUI right away.
         self.emit(Event::Notice("イヤホンを再起動しています…".into()));
-        if !self.exchange(id, &[value], SETTLE) {
-            self.emit(Event::Notice(String::new()));
-            return false;
-        }
-        self.dev = None;
-        self.state = DeviceState::default();
-        self.emit(Event::State(self.state.clone()));
-        self.emit(Event::Connection(Connection::Connecting(self.kind)));
-        let mut wait = RESTART_FIRST_WAIT;
+        self.emit(Event::Connection(Connection::Connecting));
+        // The link may break while sending. What came of it is read after the restart.
+        let _ = driver.set(&setting);
+        let link = LinkChoice::Only(driver.link());
+        drop(driver);
+        let (mut wait, between) = self.connector.restart_waits();
         for attempt in 1..=RESTART_ATTEMPTS {
             // Commands other than Shutdown are dropped: the GUI disables its controls meanwhile.
-            if let Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) = self.commands.recv_timeout(wait) {
-                return true;
-            }
-            wait = RESTART_RETRY_WAIT;
-            match self.try_connect() {
-                Ok(()) => {
-                    self.emit(Event::Notice(String::new()));
-                    return false;
+            let until = Instant::now() + wait;
+            while let Some(c) = self.next(until.saturating_duration_since(Instant::now()))? {
+                if matches!(c, Command::Shutdown) {
+                    return Err(Closing);
                 }
+            }
+            wait = between;
+            match self.try_connect(link) {
+                Ok(()) => break,
                 Err(_) if attempt < RESTART_ATTEMPTS => {}
                 Err(e) => {
-                    self.emit(Event::Notice(String::new()));
                     self.fail("イヤホンに再接続できませんでした", Some(e));
                     self.emit(Event::Connection(Connection::Disconnected));
                 }
             }
         }
-        false
+        self.emit(Event::Notice(String::new()));
+        Ok(())
     }
+}
 
-    /// The link broke without the user asking for it.
-    fn lost_link(&mut self, cause: Option<crate::Error>) {
-        self.dev = None;
-        self.fail("イヤホンとの接続が切れました", cause);
-        self.emit(Event::Connection(Connection::Disconnected));
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feature::Switch;
 
-    fn apply(&mut self, frames: &[Frame]) {
-        let mut changed = false;
-        for f in frames {
-            let fit_result = qtil::split(f) == Some((qtil::FEATURE_EARBUD_FIT, qtil::TYPE_NOTIFICATION, qtil::FIT_NOTIFY_RESULT));
-            if fit_result && self.state.fit_testing {
-                self.fit_result_at = Some(Instant::now());
-            }
-            changed |= self.state.apply(f);
-        }
-        if changed {
-            self.emit(Event::State(self.state.clone()));
-        }
-    }
+    #[test]
+    fn outdated_states_are_dropped() {
+        let (commands, _arrived) = mpsc::channel();
+        let (thread, events) = mpsc::channel();
+        let ctl = Controller { commands, events, sent: Cell::new(0), done: mpsc::channel().1 };
+        let state = |fit_test| {
+            let mut s = DeviceState::default();
+            s.fit_test = fit_test;
+            Event::State(s)
+        };
+        let next = || ctl.event(Duration::ZERO);
 
-    /// Runs one request on the device; applies its answer and anything else that arrived
-    /// meanwhile. `None` when there is no link or it failed (it is dropped then), otherwise the
-    /// answer, if one came in time.
-    fn call(&mut self, request: impl FnOnce(&mut Device) -> crate::Result<Option<Frame>>) -> Option<Option<Frame>> {
-        let dev = self.dev.as_mut()?;
-        let result = request(dev);
-        let mut frames = std::mem::take(&mut dev.unsolicited);
-        let closed = dev.is_closed();
-        match result {
-            Ok(answer) => {
-                frames.extend(answer.clone());
-                self.apply(&frames);
-                if closed {
-                    self.lost_link(None);
-                    return None;
-                }
-                Some(answer)
-            }
-            Err(e) => {
-                self.apply(&frames);
-                self.lost_link(Some(e));
-                None
-            }
-        }
-    }
+        thread.send((state(false), 0)).unwrap();
+        assert!(matches!(next(), Some(Event::State(_))));
 
-    /// Sends one vendor 0x000A request; false if the link is gone.
-    fn exchange(&mut self, id: u16, payload: &[u8], timeout: Duration) -> bool {
-        self.call(|d| d.request(id, payload, timeout)).is_some()
-    }
+        // Drawn up while the change was on its way.
+        ctl.send(Command::Set(Setting::Switch(Switch::GameMode, true)));
+        thread.send((state(false), 0)).unwrap();
+        thread.send((Event::Notice("shown anyway".into()), 0)).unwrap();
+        thread.send((state(true), 1)).unwrap();
+        assert!(matches!(next(), Some(Event::Notice(_))));
+        assert!(matches!(next(), Some(Event::State(s)) if s.fit_test));
+        assert!(next().is_none());
 
-    /// Sends one Qualcomm GAIA v3 command (see [`Device::request_qtil`]).
-    fn qtil(&mut self, feature: u8, id: u8, payload: &[u8]) -> Option<Option<Frame>> {
-        self.call(|d| d.request_qtil(feature, id, payload, DEFAULT_TIMEOUT))
-    }
-
-    /// Reads the Qualcomm EQ. Stops quietly if the earbuds do not have it.
-    fn query_eq(&mut self) {
-        for &id in EQ_QUERIES {
-            let answer = match self.qtil(qtil::FEATURE_MUSIC_PROCESSING, id, &[]) {
-                None => return,
-                Some(Some(f)) if !qtil::is_error(&f) => f,
-                Some(_) => return,
-            };
-            if id == qtil::EQ_GET_USER_BAND_COUNT
-                && let Some(&n @ 1..) = answer.payload.first()
-            {
-                self.qtil(qtil::FEATURE_MUSIC_PROCESSING, qtil::EQ_GET_USER_BANDS, &[0, n - 1]);
-            }
-        }
-    }
-
-    /// Listens for `d`, applying whatever arrives; false if the link is gone.
-    fn settle(&mut self, d: Duration) -> bool {
-        self.call(|dev| {
-            let frames = dev.listen(d);
-            dev.unsolicited.extend(frames);
-            Ok(None)
-        })
-        .is_some()
-    }
-
-    // The earbuds answer EQ writes at once but apply them ~0.2 s later (a read right after the
-    // answer still shows the old value), so wait before reading back.
-
-    fn set_eq_preset(&mut self, id: u8) {
-        if let Some(answer) = self.qtil(qtil::FEATURE_MUSIC_PROCESSING, qtil::EQ_SELECT, &[id]) {
-            if answer.as_ref().is_none_or(qtil::is_error) {
-                self.fail("イコライザーを切り替えられませんでした", None);
-            }
-            if self.settle(SETTLE) {
-                self.qtil(qtil::FEATURE_MUSIC_PROCESSING, qtil::EQ_GET_SELECTED, &[]);
-            }
-        }
-        if self.dev.is_some() {
-            self.emit(Event::State(self.state.clone()));
-        }
-    }
-
-    fn set_eq_gain(&mut self, band: u8, db: f32) {
-        let payload = qtil::user_gain_payload(band, db);
-        if let Some(answer) = self.qtil(qtil::FEATURE_MUSIC_PROCESSING, qtil::EQ_SET_USER_GAINS, &payload) {
-            if answer.as_ref().is_none_or(qtil::is_error) {
-                self.fail("イコライザーを変更できませんでした", None);
-            }
-            if self.settle(SETTLE) {
-                self.qtil(qtil::FEATURE_MUSIC_PROCESSING, qtil::EQ_GET_USER_BANDS, &[band, band]);
-            }
-        }
-        if self.dev.is_some() {
-            self.emit(Event::State(self.state.clone()));
-        }
-    }
-
-    fn start_fit_test(&mut self) {
-        if self.state.fit_testing {
-            return;
-        }
-        // GAIA v3 notifications only arrive for features that were registered (Qualcomm's
-        // library registers every feature when it connects; we only need this one).
-        if self.qtil(qtil::FEATURE_BASIC, qtil::BASIC_REGISTER_NOTIFICATION, &[qtil::FEATURE_EARBUD_FIT]).is_none() {
-            return;
-        }
-        self.state.fit = None;
-        match self.qtil(qtil::FEATURE_EARBUD_FIT, qtil::FIT_SET_TEST, &[1]) {
-            None => return,
-            Some(Some(f)) if !qtil::is_error(&f) => {
-                self.state.fit_testing = true;
-                self.fit_started = Some(Instant::now());
-                self.fit_result_at = None;
-            }
-            Some(_) => self.fail("フィット感検出を始められませんでした", None),
-        }
-        self.emit(Event::State(self.state.clone()));
-    }
-
-    fn stop_fit_test(&mut self, error: Option<&str>) {
-        self.state.fit_testing = false;
-        self.fit_started = None;
-        self.fit_result_at = None;
-        self.qtil(qtil::FEATURE_EARBUD_FIT, qtil::FIT_SET_TEST, &[0]);
-        if let Some(e) = error {
-            self.fail(e, None);
-        }
-        if self.dev.is_some() {
-            self.emit(Event::State(self.state.clone()));
-        }
-    }
-
-    /// Take the result once no new one came for [`FIT_SETTLE`], then stop.
-    fn check_fit_test(&mut self) {
-        if !self.state.fit_testing {
-            return;
-        }
-        if self.fit_result_at.is_some_and(|t| t.elapsed() >= FIT_SETTLE) {
-            self.stop_fit_test(None);
-        } else if self.fit_result_at.is_none() && self.fit_started.is_some_and(|t| t.elapsed() >= FIT_TIMEOUT) {
-            self.stop_fit_test(Some("フィット感を測定できませんでした"));
-        }
-    }
-
-    fn query_all(&mut self, ids: &[u16]) {
-        for &id in ids {
-            if !self.exchange(id, &[], DEFAULT_TIMEOUT) {
-                return;
-            }
-        }
-    }
-
-    /// Setters get no acknowledgement of their own on the Air6 Pro: wait briefly (collecting
-    /// any notification), then read the value back.
-    fn set(&mut self, id: u16, value: u8, readback: u16) {
-        self.set_bytes(id, &[value], readback)
-    }
-
-    fn set_bytes(&mut self, id: u16, payload: &[u8], readback: u16) {
-        if self.exchange(id, payload, SETTLE) {
-            self.exchange(readback, &[], DEFAULT_TIMEOUT);
-        }
-        // Always report back: the GUI shows the new value optimistically and must be
-        // corrected when the earbuds refuse (e.g. ANC while they sit in the case).
-        if self.dev.is_some() {
-            self.emit(Event::State(self.state.clone()));
-        }
+        // Commands that change nothing do not count.
+        ctl.send(Command::Refresh);
+        thread.send((state(false), 1)).unwrap();
+        assert!(next().is_some());
     }
 }

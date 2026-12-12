@@ -1,7 +1,7 @@
 // No console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! SOUNDPEATS Air6 Pro controller for Windows (GUI).
+//! Controller for SOUNDPEATS earbuds on Windows (GUI).
 //!
 //! Layout follows Windows 11 settings apps: a navigation pane on the left (device, connection
 //! state and pages) and the selected page on a content layer, built from setting cards.
@@ -19,10 +19,14 @@ use gui::pages::Page;
 use gui::theme::{self, Palette};
 use gui::updates::Updater;
 use gui::widgets::{self, Kind};
-use gui::demo;
+use gui::demo::{self, Scene};
 use peats::controller::{Command, Connection, Controller, Event};
+use peats::driver::{Connector, Earbuds};
+use peats::feature::{Level, Setting, Switch};
+use peats::link::{LinkChoice, LinkKind};
+use peats::model::Model;
 use peats::state::DeviceState;
-use peats::transport::LinkKind;
+use peats::transport::Bluetooth;
 
 /// Content never gets wider than this (Windows settings pages stop at about 1000 px).
 const MAX_CONTENT_WIDTH: f32 = 1000.0;
@@ -51,10 +55,12 @@ fn main() -> eframe::Result {
 
 pub(crate) struct App {
     ctl: Controller,
-    link: LinkKind,
+    link: LinkChoice,
     conn: Connection,
-    /// Bluetooth address of the paired earbuds, once the controller found them.
-    address: Option<u64>,
+    /// The earbuds paired with this PC, and which of them the app is for.
+    earbuds: Vec<Earbuds>,
+    current: usize,
+    model: Option<Model>,
     state: DeviceState,
     /// Last problem: the message and its technical cause.
     error: Option<(String, Option<String>)>,
@@ -68,10 +74,14 @@ pub(crate) struct App {
     confirm: Option<Confirm>,
     /// EQ band being dragged `(band, dB)`: sent when the drag ends.
     eq_drag: Option<(u8, f32)>,
-    /// Prompt volume being dragged.
-    prompt_drag: Option<u8>,
-    /// `SOUNDPEATS_DEMO`: made-up state, nothing is sent to the earbuds.
+    /// Slider being dragged, and where it is.
+    level_drag: Option<(Level, u8)>,
+    /// The report about the earbuds: asked for, and when it was copied.
+    reporting: bool,
+    report_copied: Option<Instant>,
+    /// `SOUNDPEATS_DEMO`: simulated earbuds, and the scene still to be shown.
     demo: bool,
+    scene: Option<Scene>,
     started: Instant,
     /// `SOUNDPEATS_SCREENSHOT` debug mode (see `screenshot.rs`).
     shot: Option<Shot>,
@@ -95,117 +105,161 @@ pub(crate) struct Confirm {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let ctx = cc.egui_ctx.clone();
-        theme::install_fonts(&ctx);
+        let ctx = &cc.egui_ctx;
         #[cfg(windows)]
         gui::app_icon::set_window_icon(cc);
+        let simulated = demo::from_env();
+        let demo = simulated.is_some();
+        let (connector, scene): (Box<dyn Connector>, _) = match simulated {
+            Some((sim, scene)) => (Box::new(sim), scene),
+            None => (Box::new(Bluetooth::default()), None),
+        };
+        let mut app = App::with(ctx, connector);
+        (app.demo, app.scene) = (demo, scene);
+        if scene == Some(Scene::Disconnected) {
+            app.send(Command::Disconnect);
+        }
         // SOUNDPEATS_THEME=light|dark overrides the Windows setting.
-        let force = match std::env::var("SOUNDPEATS_THEME").as_deref() {
-            Ok("light") => Some(Theme::Light),
-            Ok("dark") => Some(Theme::Dark),
-            _ => None,
-        };
-        let accents = theme::system_accent();
-        theme::install_styles(&ctx, accents, force);
-
-        let wake = ctx.clone();
-        let ctl = Controller::spawn(None, move || wake.request_repaint());
-        let link = LinkKind::Ble;
-        // SOUNDPEATS_DEMO (see gui/demo.rs): 1 = connected with made-up values,
-        // disconnected, busy (progress, an error, ringing, fit test running), confirm (a dialog),
-        // update (a newer release is available).
-        let demo = std::env::var("SOUNDPEATS_DEMO").ok();
-        let (conn, mut state, updated) = match demo.as_deref() {
-            Some("disconnected") => (Connection::Disconnected, DeviceState::default(), None),
-            Some(_) => (Connection::Connected(link), demo::state(), Some(Instant::now())),
-            None => {
-                ctl.send(Command::Connect(link));
-                (Connection::Connecting(link), DeviceState::default(), None)
-            }
-        };
-        let (mut notice, mut error, mut confirm) = (None::<String>, None, None);
-        match demo.as_deref() {
-            Some("busy") => {
-                state.ring_left = Some(true);
-                state.fit_testing = true;
-                notice = Some("イヤホンを再起動しています…".to_string());
-                error = Some(("イヤホンに接続できませんでした。ケースから出して、もう一度接続してください".to_string(), Some("GAIA GATT service not found (Unreachable)".to_string())));
-            }
-            Some("confirm") => {
-                confirm = Some(gui::pages::reboot_confirm(true));
-            }
+        match std::env::var("SOUNDPEATS_THEME").as_deref() {
+            Ok("light") => ctx.set_theme(Theme::Light),
+            Ok("dark") => ctx.set_theme(Theme::Dark),
             _ => {}
         }
-        let shot = std::env::var_os("SOUNDPEATS_SCREENSHOT")
+        if let Some(page) = std::env::var("SOUNDPEATS_PAGE").ok().and_then(|p| Page::from_name(&p)) {
+            app.page = page;
+        }
+        app.shot = std::env::var_os("SOUNDPEATS_SCREENSHOT")
             .map(|p| Shot { path: p.into(), requested: false, done: Arc::new(AtomicBool::new(false)) });
-        let mut updater = Updater::new();
-        if demo.as_deref() == Some("update") {
-            updater.demo();
-        } else if demo.is_none() && shot.is_none() {
+        if scene == Some(Scene::Update) {
+            app.updater.demo();
+        } else if !demo && app.shot.is_none() {
             // Release builds look for a newer release at start-up. Debug builds only when
             // SOUNDPEATS_UPDATE_URL points somewhere (for testing the updater).
             if !cfg!(debug_assertions) || std::env::var_os("SOUNDPEATS_UPDATE_URL").is_some() {
-                updater.check(&ctx, false);
+                app.updater.check(ctx, false);
             }
         }
+        app
+    }
+
+    /// The app for the earbuds of `connector`, already connecting.
+    fn with(ctx: &egui::Context, connector: Box<dyn Connector>) -> Self {
+        theme::install_fonts(ctx);
+        let accents = theme::system_accent();
+        theme::install_styles(ctx, accents);
+        let wake = ctx.clone();
+        let ctl = Controller::spawn(connector, move || wake.request_repaint());
+        ctl.send(Command::Connect { address: None, link: LinkChoice::Auto });
         App {
             ctl,
-            link,
-            conn,
-            address: None,
-            state,
-            error,
-            notice,
-            updated,
-            page: std::env::var("SOUNDPEATS_PAGE").ok().and_then(|p| Page::from_name(&p)).unwrap_or(Page::Home),
+            link: LinkChoice::Auto,
+            conn: Connection::Connecting,
+            earbuds: Vec::new(),
+            current: 0,
+            model: None,
+            state: DeviceState::default(),
+            error: None,
+            notice: None,
+            updated: None,
+            page: Page::Home,
             accents,
-            confirm,
+            confirm: None,
             eq_drag: None,
-            prompt_drag: None,
-            demo: demo.is_some(),
+            level_drag: None,
+            reporting: false,
+            report_copied: None,
+            demo: false,
+            scene: None,
             started: Instant::now(),
-            shot,
-            updater,
+            shot: None,
+            updater: Updater::new(),
         }
     }
 
-    /// Sends a command to the Bluetooth thread (dropped in demo mode).
     pub(crate) fn send(&self, c: Command) {
-        if !self.demo {
-            self.ctl.send(c);
-        }
+        self.ctl.send(c);
     }
 
-    fn poll_events(&mut self) {
-        while let Ok(ev) = self.ctl.events.try_recv() {
+    /// Changes a setting and shows it at once; the earbuds' answer corrects it if refused.
+    pub(crate) fn set(&mut self, setting: Setting) {
+        self.state.expect(&setting);
+        self.send(Command::Set(setting));
+    }
+
+    fn poll_events(&mut self, ctx: &egui::Context) {
+        while let Some(ev) = self.ctl.event(Duration::ZERO) {
             match ev {
                 Event::Connection(c) => {
-                    if matches!(c, Connection::Connected(_) | Connection::Connecting(_)) {
-                        self.error = None;
-                    }
-                    if c == Connection::Disconnected {
-                        self.state = DeviceState::default();
+                    match c {
+                        Connection::Disconnected => {
+                            self.state = DeviceState::default();
+                            self.reporting = false;
+                        }
+                        Connection::Connecting => self.error = None,
+                        Connection::Connected(_) => (self.error, self.notice) = (None, None),
                     }
                     self.conn = c;
                 }
+                Event::Earbuds { list, current } => {
+                    // Nothing is known yet about other earbuds than before.
+                    if self.address() != list.get(current).map(|e| e.address) {
+                        self.state = DeviceState::default();
+                    }
+                    (self.earbuds, self.current) = (list, current);
+                }
+                Event::Model(m) => self.model = Some(m),
                 Event::State(s) => {
                     self.state = s;
                     self.updated = Some(Instant::now());
                 }
                 Event::Error { message, detail } => self.error = Some((message, detail)),
                 Event::Notice(n) => self.notice = (!n.is_empty()).then_some(n),
-                Event::Address(a) => self.address = Some(a),
+                Event::Report(text) => {
+                    ctx.copy_text(text);
+                    (self.reporting, self.report_copied) = (false, Some(Instant::now()));
+                }
             }
         }
+    }
+
+    /// Puts a demo scene on top of the simulated earbuds once those have been read.
+    fn play_scene(&mut self, ctx: &egui::Context) {
+        if !matches!(self.scene, Some(Scene::Busy | Scene::Confirm)) {
+            return;
+        }
+        if self.updated.is_none_or(|t| t.elapsed() < Duration::from_millis(300)) {
+            return ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.scene.take() == Some(Scene::Confirm) {
+            self.confirm = Some(self.restart_confirm(Switch::Ldac, true));
+            return;
+        }
+        self.state.set_switch(Switch::RingLeft, true);
+        self.state.fit_testing = true;
+        self.notice = Some("イヤホンを再起動しています…".into());
+        self.error = Some((
+            "イヤホンに接続できませんでした。ケースから出して、もう一度接続してください".into(),
+            Some("GATT service not found (Unreachable)".into()),
+        ));
     }
 
     pub(crate) fn connected(&self) -> bool {
         matches!(self.conn, Connection::Connected(_))
     }
 
+    /// Bluetooth address of the earbuds in use.
+    pub(crate) fn address(&self) -> Option<u64> {
+        self.earbuds.get(self.current).map(|e| e.address)
+    }
+
+    /// Product name of the earbuds in use.
+    pub(crate) fn name(&self) -> String {
+        self.model.as_ref().map_or("イヤホン".into(), |m| m.name.clone())
+    }
+
     pub(crate) fn connect(&mut self) {
-        self.send(Command::Connect(self.link));
-        self.conn = Connection::Connecting(self.link);
+        self.send(Command::Connect { address: self.address(), link: self.link });
+        self.conn = Connection::Connecting;
     }
 
     /// Navigation pane: the device and its connection state, the pages, and "情報" at the bottom.
@@ -215,7 +269,7 @@ impl App {
         let (dot, status) = self.status_text(&p);
         if compact {
             ui.vertical_centered(|ui| {
-                widgets::device_badge(ui, 40.0, p.accent).on_hover_text(format!("Air6 Pro — {status}"));
+                widgets::device_badge(ui, 40.0, p.accent).on_hover_text(format!("{} — {status}", self.name()));
             });
         } else {
             ui.horizontal(|ui| {
@@ -224,7 +278,7 @@ impl App {
                 ui.add_space(2.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(theme::body_strong("Air6 Pro").size(15.0).color(p.text));
+                    ui.label(theme::body_strong(self.name()).size(15.0).color(p.text));
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         widgets::status_dot(ui, dot);
@@ -234,7 +288,7 @@ impl App {
             });
         }
         ui.add_space(20.0);
-        for page in Page::MAIN {
+        for page in Page::MAIN.into_iter().filter(|&p| self.has_page(p)).collect::<Vec<_>>() {
             if widgets::nav_item(ui, page.icon(), page.label(), self.page == page, compact).clicked() {
                 self.page = page;
             }
@@ -251,7 +305,7 @@ impl App {
     pub(crate) fn status_text(&self, p: &Palette) -> (Color32, String) {
         match self.conn {
             Connection::Connected(_) => (p.success, "接続済み".into()),
-            Connection::Connecting(_) => (p.caution, "接続しています…".into()),
+            Connection::Connecting => (p.caution, "接続しています…".into()),
             Connection::Disconnected => (p.strong, "未接続".into()),
         }
     }
@@ -309,31 +363,34 @@ impl App {
         if let Some(ok) = decision {
             let c = self.confirm.take().unwrap();
             if ok {
-                self.apply_confirmed(&c.command);
+                match &c.command {
+                    // What restarts the earbuds is read again afterwards.
+                    Command::Set(Setting::Switch(Switch::Multipoint | Switch::Ldac | Switch::LeAudio, _)) => {}
+                    Command::Set(setting) => self.state.expect(setting),
+                    Command::FitTest(on) => self.state.fit_testing = *on,
+                    _ => {}
+                }
                 self.send(c.command);
             }
-        }
-    }
-
-    /// Shows a confirmed change right away (the earbuds' answer corrects it if refused).
-    fn apply_confirmed(&mut self, c: &Command) {
-        match *c {
-            Command::SetRing { left: true, on } => self.state.ring_left = Some(on),
-            Command::SetRing { left: false, on } => self.state.ring_right = Some(on),
-            Command::SetDrainage(on) => self.state.drainage = Some(on),
-            _ => {}
         }
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_events();
+        self.draw(ui);
+    }
+}
+
+impl App {
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.poll_events(&ctx);
+        self.play_scene(&ctx);
         if self.updater.poll() {
             // The installer replaces the exe and starts the app again.
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        let ctx = ui.ctx().clone();
         let p = match ctx.theme() {
             Theme::Dark => Palette::dark(self.accents.0),
             Theme::Light => Palette::light(self.accents.1),
@@ -376,11 +433,9 @@ impl eframe::App for App {
         self.confirm_dialog(&ctx);
         self.take_screenshot(&ctx);
     }
-}
 
-impl App {
     /// `SOUNDPEATS_SCREENSHOT`: once everything has been read (and drawn for a moment),
-    /// save the window as a PNG and quit. In demo mode: after 1.5 s.
+    /// save the window as a PNG and quit. In demo mode, or when connecting failed: after 1.5 s.
     fn take_screenshot(&mut self, ctx: &egui::Context) {
         let Some(shot) = &mut self.shot else { return };
         if shot.done.load(Ordering::SeqCst) {
@@ -388,11 +443,8 @@ impl App {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(200));
-        let ready = if self.demo {
-            self.started.elapsed() > Duration::from_millis(1500)
-        } else {
-            self.updated.is_some_and(|t| t.elapsed().as_millis() > 1500) && self.state.has_eq()
-        };
+        let since = if self.demo || self.conn == Connection::Disconnected { Some(self.started) } else { self.updated };
+        let ready = since.is_some_and(|t| t.elapsed() > Duration::from_millis(1500));
         if shot.requested || !ready {
             return;
         }

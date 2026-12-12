@@ -346,11 +346,8 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Installs both theme styles. `force` overrides the system light/dark setting.
-pub fn install_styles(ctx: &egui::Context, accents: (Color32, Color32), force: Option<Theme>) {
+/// Installs both theme styles; Windows decides between light and dark.
+pub fn install_styles(ctx: &egui::Context, accents: (Color32, Color32)) {
     ctx.set_style_of(Theme::Dark, style(&Palette::dark(accents.0)));
     ctx.set_style_of(Theme::Light, style(&Palette::light(accents.1)));
-    if let Some(t) = force {
-        ctx.set_theme(t);
-    }
 }
