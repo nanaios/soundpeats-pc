@@ -80,7 +80,7 @@ foreach ($e in $entries) {
 }
 
 $out = [System.Text.StringBuilder]::new()
-[void]$out.AppendLine('soundpeats-pc includes the following third-party software.')
+[void]$out.AppendLine("$($packages[$rootId].metadata.'display-name') includes the following third-party software.")
 [void]$out.AppendLine('Each entry gives the crate, its license and the license texts that came with it.')
 [void]$out.AppendLine()
 foreach ($l in $lines) { [void]$out.AppendLine($l) }

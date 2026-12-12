@@ -1,4 +1,4 @@
-# soundpeats-pc
+# SOUNDPEATS Unofficial App
 
 SOUNDPEATS Air6 Pro を Windows から操作する、**非公式**のアプリです（Rust / egui）。
 
@@ -11,9 +11,17 @@ SOUNDPEATS Air6 Pro を Windows から操作する、**非公式**のアプリ�
 - イコライザー（イヤホン本体にある Qualcomm 標準のもの）
 - タッチ操作の割り当てと、タッチ操作の無効化
 - ゲームモード、装着検出、Dolby
-- マルチポイント、LDAC、LE Audio（マルチポイントと LDAC はイヤホンが再起動し、自動で再接続します）
+- マルチポイントと LDAC の切り替え、LE Audio
 - 通知音の音量と言語
 - イヤホンを探す（左右を鳴らす）、フィット感検出、排水
+
+## 各機能について
+
+- **マルチポイントと LDAC**: Air6 Pro では常にどちらか一方だけが有効です。切り替えるとイヤホンが再起動し、アプリは自動で接続し直します。LDAC の使用中はゲームモードを使えません。Windows は標準では LDAC に対応していないので、LDAC は対応する Android スマートフォンなどで使う設定です
+- **LE Audio**: 設定を送る処理だけを実装していて、実機での動作は確かめていません
+- **イコライザー**: イヤホン本体にある Qualcomm 標準のもので、公式アプリのイコライザーとは別の仕組みです。イヤホンはプリセットの名前を持っていないので、番号で表示します
+- **シーン名**: ノイズキャンセリングは公式アプリの表示、外音取り込みは同じメーカーの別機種の設定に合わせています
+- **音声ガイドの言語**: Air6 Pro で確かめた日本語と English から選べます
 
 ## 動作環境
 
@@ -43,6 +51,8 @@ cargo build --release
 
 - `target\release\soundpeats-pc.exe`: GUI アプリ
 - `target\release\peats-cli.exe`: 試験用のコマンドラインツール（`peats-cli devices` でペアリング済みの Air6 Pro を一覧、`peats-cli status` で状態の読み取り、`peats-cli update-check` で最新リリースの確認）
+
+アプリ名は `Cargo.toml` の `display-name` で決まり、ウィンドウ、exe の情報、インストーラー、ショートカットがすべてこれを使います。リポジトリ、exe、インストール先のフォルダーの名前は `soundpeats-pc` です。
 
 アイコン（`assets\app.ico`）はコードで描いたものです（`src\gui\app_icon.rs`）。描き方を変えたら `$env:SOUNDPEATS_WRITE_ICON=1; cargo test app_ico` で作り直します。
 

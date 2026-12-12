@@ -7,6 +7,11 @@ license = "MIT"
 repository = "https://github.com/nanaios/soundpeats-pc"
 publish = false
 
+[package.metadata]
+# The name shown to the user. The window, the exe (build.rs), the installer and the license
+# list all take it from here. File names and the install folder stay "soundpeats-pc".
+display-name = "SOUNDPEATS Unofficial App"
+
 [lib]
 name = "peats"
 path = "src/lib.rs"
@@ -25,6 +30,8 @@ embed-resource = "3"
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
 
 [target.'cfg(windows)'.dependencies]
+# The window's handle, to set its icon (src/gui/app_icon.rs).
+raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Collections",
@@ -46,4 +53,9 @@ windows = { version = "0.62", features = [
     # The GUI follows the Windows accent color (UISettings).
     "UI",
     "UI_ViewManagement",
+    # The window icon.
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
 ] }

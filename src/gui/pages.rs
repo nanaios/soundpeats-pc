@@ -1,15 +1,17 @@
 //! The pages shown on the content layer. Each setting lives on one page, as a card with its
-//! header, a short description (or the reason it is unavailable) and its control on the right.
+//! header, its control on the right and, where the header does not say enough, a short description.
 
 use eframe::egui::{self, Align, Layout, Ui};
 use peats::controller::{Command, Connection};
 use peats::proto::qtil::{self, Fit};
-use peats::proto::{self, NoiseControl};
+use peats::proto::NoiseControl;
 use peats::transport::LinkKind;
 
+use super::app_icon;
 use super::icons;
 use super::theme::{self, Palette};
-use super::widgets::{self, Kind, Mark, Severity, card, section, setting_card, setting_row, switch};
+use super::updates;
+use super::widgets::{self, Kind, Mark, Severity, Tile, card, section, setting_card, setting_row, switch};
 use crate::{App, Confirm, link_name};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,7 +45,7 @@ impl Page {
         match self {
             Page::Home => icons::HOME,
             Page::Sound => icons::EQUALIZER,
-            Page::Touch => icons::TOUCH_POINTER,
+            Page::Touch => icons::TOUCH,
             Page::Connection => icons::BLUETOOTH,
             Page::General => icons::SETTINGS,
             Page::Tools => icons::REPAIR,
@@ -90,20 +92,21 @@ impl App {
     fn info_bars(&mut self, ui: &mut Ui) {
         let mut shown = self.update_bar(ui);
         if let Some(n) = self.notice.clone() {
-            widgets::info_bar(ui, Severity::Info, true, "", &n, false, |_| {});
+            widgets::info_bar(ui, Severity::Info, true, &n, None, false, |_| {});
             shown = true;
         }
-        if let Some(e) = self.error.clone() {
-            if widgets::info_bar(ui, Severity::Error, false, "エラー", &e, true, |_| {}) {
+        if let Some((message, detail)) = self.error.clone() {
+            if widgets::info_bar(ui, Severity::Error, false, &message, detail.as_deref(), true, |_| {}) {
                 self.error = None;
             }
             shown = true;
         }
-        if self.page != Page::Home && self.page != Page::About {
+        // Home and the connection page show the connection (and its button) themselves.
+        if !matches!(self.page, Page::Home | Page::Connection | Page::About) {
             match self.conn {
                 Connection::Disconnected => {
                     let mut connect = false;
-                    widgets::info_bar(ui, Severity::Warning, false, "未接続", "イヤホンに接続していません。", false, |ui| {
+                    widgets::info_bar(ui, Severity::Warning, false, "イヤホンに接続していません", None, false, |ui| {
                         connect = widgets::button(ui, Kind::Accent, None, "接続").clicked();
                     });
                     if connect {
@@ -111,11 +114,12 @@ impl App {
                     }
                     shown = true;
                 }
-                Connection::Connecting(_) => {
-                    widgets::info_bar(ui, Severity::Info, true, "", "イヤホンに接続しています…", false, |_| {});
+                // A notice (the earbuds rebooting) already says why.
+                Connection::Connecting(_) if self.notice.is_none() => {
+                    widgets::info_bar(ui, Severity::Info, true, "イヤホンに接続しています…", None, false, |_| {});
                     shown = true;
                 }
-                Connection::Connected(_) => {}
+                _ => {}
             }
         }
         if shown {
@@ -149,7 +153,7 @@ impl App {
             egui::Sides::new().shrink_left().height(64.0).spacing(16.0).show(
                 ui,
                 |ui| {
-                    widgets::icon_badge(ui, icons::EARBUD, 56.0, p.accent);
+                    widgets::device_badge(ui, 56.0, p.accent);
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
@@ -175,26 +179,13 @@ impl App {
                         if widgets::button(ui, Kind::Accent, Some(icons::BLUETOOTH), "接続").clicked() {
                             self.connect();
                         }
-                        self.link_combo(ui);
                     }
                 },
             );
             ui.add_space(4.0);
             widgets::divider(ui);
             ui.add_space(12.0);
-            match self.conn {
-                Connection::Connected(_) => self.battery_tiles(ui),
-                Connection::Connecting(_) => {
-                    ui.label(theme::body("イヤホンに接続しています。しばらくお待ちください。").color(p.text_secondary));
-                }
-                Connection::Disconnected => {
-                    ui.label(theme::body("イヤホンに接続していません。").color(p.text));
-                    ui.label(
-                        theme::caption("イヤホンをケースから出し、この PC とペアリングされていることを確かめてから「接続」を押してください。")
-                            .color(p.text_secondary),
-                    );
-                }
-            }
+            self.battery_tiles(ui);
             ui.add_space(4.0);
         });
     }
@@ -246,7 +237,7 @@ impl App {
                 (NoiseControl::Anc, icons::QUIET, "ノイズキャンセリング"),
                 (NoiseControl::Transparency, icons::EAR, "外音取り込み"),
             ];
-            let tiles: Vec<_> = modes.iter().map(|m| (m.1, m.2)).collect();
+            let tiles: Vec<_> = modes.iter().map(|m| Tile { icon: m.1, label: m.2, caption: "" }).collect();
             let selected = modes.iter().position(|m| Some(m.0) == self.state.noise_control);
             let picked = ui.add_enabled_ui(connected, |ui| widgets::mode_tiles(ui, &tiles, selected)).inner;
             if let Some(i) = picked {
@@ -260,19 +251,18 @@ impl App {
                 Some(NoiseControl::Transparency) => (&self.state.transparency_scenes, transparency_scene_name, true),
                 _ => (&[], anc_scene_name, false),
             };
+            if scenes.is_empty() {
+                ui.add_space(-8.0);
+                return;
+            }
             let mut picked = None;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 ui.add_sized([56.0, 32.0], egui::Label::new(theme::caption("シーン").color(p.text_secondary)));
-                if self.state.noise_control == Some(NoiseControl::Off) {
-                    ui.label(theme::caption("ノイズコントロールがオフのときは選べません").color(p.text_tertiary));
-                } else if scenes.is_empty() {
-                    ui.label(theme::caption("—").color(p.text_tertiary));
-                }
                 ui.add_enabled_ui(connected, |ui| {
                     for &(id, active) in scenes {
-                        let label = name(id).map_or_else(|| format!("0x{id:02X}"), str::to_string);
-                        if widgets::chip(ui, &label, active).on_hover_text(format!("ID 0x{id:02X}")).clicked() && !active {
+                        let label = name(id).map_or_else(|| format!("シーン {id}"), str::to_string);
+                        if widgets::chip(ui, &label, active).clicked() && !active {
                             picked = Some(id);
                         }
                     }
@@ -292,7 +282,7 @@ impl App {
 
     fn game_mode_card(&mut self, ui: &mut Ui) {
         let ldac_on = self.state.ldac == Some(true);
-        let desc = if ldac_on { "LDAC がオンのあいだは使えません" } else { "音の遅れを小さくします（動画やゲーム向け）" };
+        let desc = if ldac_on { "LDAC の使用中はオンにできません" } else { "音の遅れを減らします" };
         let enabled = self.connected() && !ldac_on;
         setting_card(ui, icons::GAME, "ゲームモード", Some(desc), |ui| {
             if let Some(on) = switch(ui, enabled, self.state.game_mode) {
@@ -304,7 +294,7 @@ impl App {
 
     fn dolby_card(&mut self, ui: &mut Ui) {
         let connected = self.connected();
-        setting_card(ui, icons::AUDIO, "Dolby Audio", Some("Dolby の音響効果を使います"), |ui| {
+        setting_card(ui, icons::AUDIO, "Dolby Audio", None, |ui| {
             if let Some(on) = switch(ui, connected, self.state.dolby) {
                 self.state.dolby = Some(on);
                 self.send(Command::SetDolby(on));
@@ -315,7 +305,6 @@ impl App {
     // --- Sound ----------------------------------------------------------------------------
 
     fn sound_page(&mut self, ui: &mut Ui) {
-        let p = Palette::of(ui.ctx());
         let connected = self.connected();
         section(ui, "オーディオ");
         self.dolby_card(ui);
@@ -323,7 +312,8 @@ impl App {
 
         section(ui, "イコライザー");
         let has_eq = self.state.has_eq();
-        setting_card(ui, icons::EQUALIZER, "プリセット", Some("イヤホン本体のイコライザー（Qualcomm）"), |ui| {
+        let user = self.state.eq_selected == Some(qtil::PRESET_USER) && !self.state.eq_bands.is_empty();
+        setting_card(ui, icons::EQUALIZER, "プリセット", None, |ui| {
             ui.add_enabled_ui(connected && has_eq, |ui| {
                 let selected = self.state.eq_selected;
                 let mut picked = None;
@@ -342,36 +332,21 @@ impl App {
                     self.send(Command::SetEqPreset(preset));
                 }
             });
+            if user {
+                let flat = self.state.eq_bands.iter().all(|b| b.gain_raw == 0);
+                let reset = ui.add_enabled_ui(connected && !flat, |ui| widgets::button(ui, Kind::Standard, None, "フラットに戻す"));
+                if reset.inner.clicked() {
+                    self.flatten_eq();
+                }
+            }
         });
-
-        if self.state.eq_selected == Some(qtil::PRESET_USER) && !self.state.eq_bands.is_empty() {
+        if user {
             self.eq_card(ui, connected);
-        } else if has_eq {
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(theme::caption("「ユーザー設定」を選ぶと、5 つの帯域を自分で調整できます。").color(p.text_secondary));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let ok = connected && self.state.eq_presets.contains(&qtil::PRESET_USER);
-                        if ui.add_enabled_ui(ok, |ui| widgets::button(ui, Kind::Standard, None, "ユーザー設定にする")).inner.clicked() {
-                            self.state.eq_selected = Some(qtil::PRESET_USER);
-                            self.send(Command::SetEqPreset(qtil::PRESET_USER));
-                        }
-                    });
-                });
-            });
         }
-        ui.add_space(8.0);
-        ui.label(
-            theme::caption(
-                "公式アプリのイコライザー（プリセットはサーバーから配信）とは別の仕組みです。プリセット 1〜9 の名前は分かっていません。",
-            )
-            .color(p.text_tertiary),
-        );
     }
 
     /// Graph of the five user EQ bands; a band is sent when its drag ends.
     fn eq_card(&mut self, ui: &mut Ui, connected: bool) {
-        let p = Palette::of(ui.ctx());
         card(ui, |ui| {
             let labels: Vec<String> = self.state.eq_bands.iter().map(|b| frequency_label(b.frequency_hz)).collect();
             let gains: Vec<f32> = self
@@ -393,27 +368,18 @@ impl App {
                     self.eq_drag = Some((band.index, e.gain));
                 }
             }
-            widgets::divider(ui);
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(theme::caption("点を上下にドラッグして調整します（±12 dB）").color(p.text_secondary));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let flat = self.state.eq_bands.iter().all(|b| b.gain_raw == 0);
-                    let ok = connected && !flat;
-                    if ui.add_enabled_ui(ok, |ui| widgets::button(ui, Kind::Standard, Some(icons::REFRESH), "フラットに戻す")).inner.clicked() {
-                        for b in &mut self.state.eq_bands {
-                            if b.gain_raw != 0 {
-                                b.gain_raw = 0;
-                                let index = b.index;
-                                if !self.demo {
-                                    self.ctl.send(Command::SetEqGain(index, 0.0));
-                                }
-                            }
-                        }
-                    }
-                });
-            });
         });
+    }
+
+    fn flatten_eq(&mut self) {
+        for i in 0..self.state.eq_bands.len() {
+            let band = &mut self.state.eq_bands[i];
+            if band.gain_raw != 0 {
+                band.gain_raw = 0;
+                let index = band.index;
+                self.send(Command::SetEqGain(index, 0.0));
+            }
+        }
     }
 
     // --- Touch ----------------------------------------------------------------------------
@@ -421,32 +387,32 @@ impl App {
     fn touch_page(&mut self, ui: &mut Ui) {
         let p = Palette::of(ui.ctx());
         let connected = self.connected();
-        setting_card(ui, icons::TOUCH, "タッチ操作を無効にする", Some("イヤホンに触れても反応しないようにします"), |ui| {
-            if let Some(on) = switch(ui, connected, self.state.touch_disabled) {
-                self.state.touch_disabled = Some(on);
-                self.send(Command::SetTouchDisabled(on));
+        // The earbuds store the opposite ("touch disabled"); on = touch works reads better.
+        let enabled = self.state.touch_disabled.map(|off| !off);
+        setting_card(ui, icons::TOUCH, "タッチ操作", None, |ui| {
+            if let Some(on) = switch(ui, connected, enabled) {
+                self.state.touch_disabled = Some(!on);
+                self.send(Command::SetTouchDisabled(!on));
             }
         });
 
-        section(ui, "ジェスチャーの割り当て");
         if self.state.key_mapping.is_empty() {
-            card(ui, |ui| {
-                ui.label(theme::body("割り当てを読み込んでいません").color(p.text_secondary));
-            });
             return;
         }
+        section(ui, "ジェスチャー");
+        let editable = connected && enabled != Some(false);
         let mut change = None;
         let mut side = |ui: &mut Ui, left: bool| {
             card(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    ui.label(theme::icon(icons::EARBUD, 18.0).color(p.accent));
+                    widgets::earbud(ui, 20.0, left, p.accent);
                     ui.label(theme::body_strong(if left { "左イヤホン" } else { "右イヤホン" }).color(p.text));
                 });
                 ui.add_space(2.0);
                 widgets::divider(ui);
-                ui.add_enabled_ui(connected, |ui| {
+                ui.add_enabled_ui(editable, |ui| {
                     for &(gesture, action) in self.state.key_mapping.iter().filter(|m| (m.0 % 2 == 1) == left) {
                         egui::Sides::new().height(40.0).show(
                             ui,
@@ -492,12 +458,8 @@ impl App {
     fn connection_page(&mut self, ui: &mut Ui) {
         let connected = self.connected();
         section(ui, "この PC との接続");
-        let (header, desc) = match self.conn {
-            Connection::Connected(k) => ("接続中", format!("{} で接続しています", link_name(k))),
-            Connection::Connecting(k) => ("接続しています…", format!("{} で接続しています", link_name(k))),
-            Connection::Disconnected => ("未接続", "イヤホンに接続していません".to_string()),
-        };
-        setting_card(ui, icons::BLUETOOTH, header, Some(&desc), |ui| match self.conn {
+        let (_, status) = self.status_text(&Palette::of(ui.ctx()));
+        setting_card(ui, icons::BLUETOOTH, &status, None, |ui| match self.conn {
             Connection::Disconnected => {
                 if widgets::button(ui, Kind::Accent, None, "接続").clicked() {
                     self.connect();
@@ -508,58 +470,52 @@ impl App {
                     if widgets::button(ui, Kind::Standard, None, "切断").clicked() {
                         self.send(Command::Disconnect);
                     }
-                    if widgets::button(ui, Kind::Standard, Some(icons::REFRESH), "再読み込み").clicked() {
-                        self.send(Command::Refresh);
-                    }
                 });
             }
         });
-        setting_card(ui, icons::LINK, "接続方式", Some("切断しているときだけ変えられます"), |ui| self.link_combo(ui));
+        setting_card(ui, icons::LINK, "接続方式", None, |ui| self.link_combo(ui));
 
-        section(ui, "イヤホンの接続設定");
-        setting_card(
-            ui,
-            icons::DEVICES,
-            "マルチポイント接続",
-            Some("2 台の機器に同時に接続します。LDAC とは同時に使えません。切り替えるとイヤホンが再起動します"),
-            |ui| {
-                if let Some(on) = switch(ui, connected, self.state.multipoint) {
-                    self.confirm = Some(reboot_confirm(format!("マルチポイント接続を{}にします", on_off(on)), !on, Command::SetMultipoint(on)));
-                }
-            },
-        );
-        setting_card(
-            ui,
-            icons::MUSIC_NOTE,
-            "LDAC",
-            Some("高音質のコーデック（対応する Android スマホ向け）。切り替えるとイヤホンが再起動します"),
-            |ui| {
-                if let Some(on) = switch(ui, connected, self.state.ldac) {
-                    self.confirm = Some(reboot_confirm(format!("LDAC を{}にします", on_off(on)), on, Command::SetLdac(on)));
-                }
-            },
-        );
-        setting_card(ui, icons::BLUETOOTH, "LE Audio", Some("Bluetooth LE Audio で接続します（実機ではまだ試していません）"), |ui| {
+        // The earbuds always have exactly one of the two on, so this is one choice.
+        section(ui, "接続モード");
+        card(ui, |ui| {
+            ui.add_space(4.0);
+            let tiles = [
+                Tile { icon: icons::DEVICES, label: "マルチポイント", caption: "2 台の機器に同時に接続" },
+                Tile { icon: icons::MUSIC_NOTE, label: "LDAC", caption: "対応機器と高音質で接続" },
+            ];
+            let selected = self.state.ldac.map(usize::from);
+            let picked = ui.add_enabled_ui(connected && selected.is_some(), |ui| widgets::mode_tiles(ui, &tiles, selected)).inner;
+            if let Some(i) = picked {
+                self.confirm = Some(reboot_confirm(i == 1));
+            }
+            ui.add_space(4.0);
+        });
+
+        section(ui, "試験的な機能");
+        setting_card(ui, icons::BLUETOOTH, "LE Audio", None, |ui| {
             if let Some(on) = switch(ui, connected, self.state.le_audio) {
                 self.confirm = Some(Confirm {
-                    title: format!("LE Audio を{}にします", on_off(on)),
-                    points: vec![
-                        "この切り替えはまだ実機で試していません。".into(),
-                        "Windows やスマホとの接続のしかたが変わる可能性があります。".into(),
-                    ],
+                    title: format!("LE Audio を{}にしますか？", if on { "オン" } else { "オフ" }),
+                    points: vec!["PC やスマートフォンとの接続方法が変わることがあります。".into()],
+                    action: if on { "オンにする" } else { "オフにする" },
                     command: Command::SetLeAudio(on),
                 });
             }
         });
     }
 
+    /// Bluetooth link to use; picking another one while connected connects again.
     fn link_combo(&mut self, ui: &mut Ui) {
-        ui.add_enabled_ui(self.conn == Connection::Disconnected, |ui| {
-            egui::ComboBox::from_id_salt("link").width(170.0).selected_text(link_name(self.link)).show_ui(ui, |ui| {
+        let before = self.link;
+        ui.add_enabled_ui(!matches!(self.conn, Connection::Connecting(_)), |ui| {
+            egui::ComboBox::from_id_salt("link").width(190.0).selected_text(link_name(self.link)).show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.link, LinkKind::Ble, link_name(LinkKind::Ble));
                 ui.selectable_value(&mut self.link, LinkKind::Spp, link_name(LinkKind::Spp));
             });
         });
+        if self.link != before && self.connected() {
+            self.connect();
+        }
     }
 
     // --- Wearing and prompts ----------------------------------------------------------------
@@ -568,7 +524,7 @@ impl App {
         let p = Palette::of(ui.ctx());
         let connected = self.connected();
         section(ui, "装着");
-        setting_card(ui, icons::EAR, "装着検出", Some("イヤホンを耳に着けているかどうかを検出します"), |ui| {
+        setting_card(ui, icons::EAR, "装着検出", None, |ui| {
             if let Some(on) = switch(ui, connected, self.state.wear_detection) {
                 self.state.wear_detection = Some(on);
                 self.send(Command::SetWearDetection(on));
@@ -576,7 +532,7 @@ impl App {
         });
 
         section(ui, "通知音");
-        setting_card(ui, icons::VOLUME, "音量", Some("通知音と音声ガイドの大きさ"), |ui| {
+        setting_card(ui, icons::VOLUME, "音量", None, |ui| {
             ui.add_enabled_ui(connected && self.state.prompt_volume.is_some(), |ui| {
                 let shown = self.prompt_drag.or(self.state.prompt_volume);
                 ui.add_sized(
@@ -599,34 +555,20 @@ impl App {
                 }
             });
         });
-        setting_card(ui, icons::LANGUAGE, "言語", Some("音声ガイドの言語"), |ui| {
+        setting_card(ui, icons::LANGUAGE, "音声ガイドの言語", None, |ui| {
             ui.add_enabled_ui(connected && self.state.voice_language.is_some(), |ui| {
                 let current = self.state.voice_language;
                 let mut picked = None;
                 egui::ComboBox::from_id_salt("lang").width(170.0).selected_text(current.map_or("—", language_name)).show_ui(ui, |ui| {
-                    for &(code, _) in proto::VOICE_LANGUAGES {
+                    for &code in LANGUAGES {
                         if ui.selectable_label(Some(code) == current, language_name(code)).clicked() && Some(code) != current {
                             picked = Some(code);
                         }
                     }
                 });
-                // English and Japanese were checked on the Air6 Pro (2026-12-11); the others may
-                // not be on the earbuds (the app gets the list per model from its server).
                 if let Some(code) = picked {
-                    if VERIFIED_LANGUAGES.contains(&code) {
-                        self.state.voice_language = Some(code);
-                        self.send(Command::SetVoiceLanguage(code));
-                    } else {
-                        self.confirm = Some(Confirm {
-                            title: format!("音声ガイドの言語を「{}」にします", language_name(code)),
-                            points: vec![
-                                "Air6 Pro で確かめたのは English と日本語だけです。".into(),
-                                "イヤホンに入っていない言語を選んだときの動きは分かりません（公式アプリは機種ごとに選べる言語をサーバーから取ってきます）。".into(),
-                                "うまくいかなければ「English」か「日本語」に戻してください。".into(),
-                            ],
-                            command: Command::SetVoiceLanguage(code),
-                        });
-                    }
+                    self.state.voice_language = Some(code);
+                    self.send(Command::SetVoiceLanguage(code));
                 }
             });
         });
@@ -639,17 +581,7 @@ impl App {
         let connected = self.connected();
 
         // Find the earbuds.
-        let ringing: Vec<&str> = [("左", self.state.ring_left), ("右", self.state.ring_right)]
-            .iter()
-            .filter(|r| r.1 == Some(true))
-            .map(|r| r.0)
-            .collect();
-        let desc = if ringing.is_empty() {
-            "大きな音を鳴らして、イヤホンのある場所を知らせます。耳から外して使ってください".to_string()
-        } else {
-            format!("{}のイヤホンが鳴っています", ringing.join("・"))
-        };
-        setting_card(ui, icons::RINGER, "イヤホンを探す", Some(&desc), |ui| {
+        setting_card(ui, icons::RINGER, "イヤホンを探す", Some("大きな音を鳴らして場所を知らせます"), |ui| {
             // Right-to-left: the right earbud's button comes first.
             for (left, label, state) in [(false, "右", self.state.ring_right), (true, "左", self.state.ring_left)] {
                 ui.add_enabled_ui(connected && state.is_some(), |ui| {
@@ -660,8 +592,9 @@ impl App {
                         }
                     } else if widgets::button(ui, Kind::Standard, Some(icons::RINGER), &format!("{label}を鳴らす")).clicked() {
                         self.confirm = Some(Confirm {
-                            title: format!("{label}のイヤホンを鳴らします"),
-                            points: vec!["大きな音が鳴ります。耳から外してから鳴らしてください。".into(), "「止める」で止まります。".into()],
+                            title: format!("{label}のイヤホンを鳴らしますか？"),
+                            points: vec!["大きな音が鳴ります。耳から外してください。".into()],
+                            action: "鳴らす",
                             command: Command::SetRing { left, on: true },
                         });
                     }
@@ -671,35 +604,29 @@ impl App {
 
         // Fit test, with the last result below.
         card(ui, |ui| {
-            setting_row(ui, icons::RULER, "フィット感検出", Some("イヤーチップが耳に合っているかを、テスト音で測ります"), |ui| {
+            setting_row(ui, icons::RULER, "フィット感検出", Some("イヤーチップが耳に合っているかを調べます"), |ui| {
                 ui.add_enabled_ui(connected, |ui| {
                     if self.state.fit_testing {
-                        if widgets::button(ui, Kind::Standard, None, "止める").clicked() {
+                        if widgets::button(ui, Kind::Accent, Some(icons::CANCEL), "止める").clicked() {
                             self.send(Command::FitTest(false));
                         }
-                        ui.label(theme::body("測定しています…").color(p.text_secondary));
                         ui.add(egui::Spinner::new().size(16.0).color(p.accent));
-                    } else if widgets::button(ui, Kind::Standard, Some(icons::PLAY), "測定を始める").clicked() {
+                    } else if widgets::button(ui, Kind::Standard, Some(icons::PLAY), "始める").clicked() {
                         self.confirm = Some(Confirm {
-                            title: "フィット感検出を始めます".into(),
-                            points: vec![
-                                "両耳にイヤホンを正しく着けてください。".into(),
-                                "音楽や動画を止め、静かな場所で測ってください（テスト音が鳴ります）。".into(),
-                                "結果は数秒で出ます。".into(),
-                            ],
+                            title: "フィット感を測定しますか？".into(),
+                            points: vec!["イヤホンを両耳に着け、静かな場所で測定してください。テスト音が鳴ります。".into()],
+                            action: "始める",
                             command: Command::FitTest(true),
                         });
                     }
                 });
             });
-            if let Some((l, r)) = self.state.fit {
+            if let (Some((l, r)), false) = (self.state.fit, self.state.fit_testing) {
                 ui.add_space(8.0);
                 widgets::divider(ui);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.add_space(28.0);
-                    ui.label(theme::caption("前回の結果").color(p.text_secondary));
-                    ui.add_space(12.0);
                     for (label, fit) in [("左", l), ("右", r)] {
                         let (mark, color, text) = fit_view(&p, fit);
                         widgets::status_icon(ui, color, mark);
@@ -711,30 +638,25 @@ impl App {
             }
         });
 
-        // Water drainage.
-        setting_card(
-            ui,
-            icons::DROP,
-            "排水機能",
-            Some("スピーカーから音を鳴らして、入った水を押し出します。耳から外して使い、終わったらオフにしてください"),
-            |ui| {
-                if let Some(on) = switch(ui, connected, self.state.drainage) {
-                    if on {
-                        self.confirm = Some(Confirm {
-                            title: "排水機能をオンにします".into(),
-                            points: vec![
-                                "公式アプリの「排水機能」と同じ設定です。スピーカーから音を鳴らして水を押し出します。".into(),
-                                "耳から外してから使ってください。終わったらオフにしてください。".into(),
-                            ],
-                            command: Command::SetDrainage(true),
-                        });
-                    } else {
+        // Water drainage: something that runs, so it starts and stops like the two above.
+        setting_card(ui, icons::DROP, "排水", Some("音の振動で、入った水を押し出します"), |ui| {
+            ui.add_enabled_ui(connected && self.state.drainage.is_some(), |ui| {
+                if self.state.drainage == Some(true) {
+                    if widgets::button(ui, Kind::Accent, Some(icons::CANCEL), "止める").clicked() {
                         self.state.drainage = Some(false);
                         self.send(Command::SetDrainage(false));
                     }
+                    ui.add(egui::Spinner::new().size(16.0).color(p.accent));
+                } else if widgets::button(ui, Kind::Standard, Some(icons::PLAY), "始める").clicked() {
+                    self.confirm = Some(Confirm {
+                        title: "排水を始めますか？".into(),
+                        points: vec!["音が鳴ります。耳から外してください。".into()],
+                        action: "始める",
+                        command: Command::SetDrainage(true),
+                    });
                 }
-            },
-        );
+            });
+        });
     }
 
     fn set_ring(&mut self, left: bool, on: bool) {
@@ -749,19 +671,33 @@ impl App {
 
     fn about_page(&mut self, ui: &mut Ui) {
         let p = Palette::of(ui.ctx());
+        card(ui, |ui| {
+            egui::Sides::new().shrink_left().height(56.0).spacing(16.0).show(
+                ui,
+                |ui| {
+                    let logo = app_icon::texture(ui.ctx(), "logo", 48.0, app_icon::rgba);
+                    ui.add(egui::Image::new((logo.id(), egui::vec2(48.0, 48.0))));
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(4.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(theme::subtitle(peats::APP_NAME).color(p.text));
+                        ui.label(theme::caption(format!("バージョン {}", env!("CARGO_PKG_VERSION"))).color(p.text_secondary));
+                    });
+                },
+                |ui| {
+                    if widgets::button(ui, Kind::Standard, Some(icons::LINK), "GitHub").clicked() {
+                        updates::open_github(env!("CARGO_PKG_REPOSITORY"));
+                    }
+                },
+            );
+        });
+        self.update_card(ui);
+
         section(ui, "デバイス");
         let address = self.address.map_or("—".to_string(), peats::format_address);
         let firmware = self.state.firmware.as_ref().map_or("—".to_string(), |f| format!("{}（{}）", f.version, f.code));
-        let link = match self.conn {
-            Connection::Connected(k) | Connection::Connecting(k) => link_name(k).to_string(),
-            Connection::Disconnected => "未接続".into(),
-        };
-        let rows = [
-            ("モデル", "SOUNDPEATS Air6 Pro".to_string()),
-            ("ファームウェア", firmware),
-            ("Bluetooth アドレス", address),
-            ("接続方式", link),
-        ];
+        let rows = [("モデル", "SOUNDPEATS Air6 Pro".to_string()), ("ファームウェア", firmware), ("Bluetooth アドレス", address)];
         card(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (i, (key, value)) in rows.iter().enumerate() {
@@ -779,29 +715,6 @@ impl App {
                 );
             }
         });
-
-        section(ui, "このアプリについて");
-        card(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.label(theme::body_strong(format!("soundpeats-pc {}", env!("CARGO_PKG_VERSION"))).color(p.text));
-            ui.label(
-                theme::caption("SOUNDPEATS 公式 Android アプリの通信を解析して作った、非公式の Windows 用アプリです。").color(p.text_secondary),
-            );
-        });
-        ui.add_space(4.0);
-        self.update_card(ui);
-
-        section(ui, "表示名について");
-        card(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            for text in [
-                "ノイズキャンセリングのシーン名は公式アプリの表示から、外音取り込みのシーン名は同じ開発元の別機種（H3）の設定から付けています。",
-                "イコライザーは Qualcomm 標準のもの（イヤホン本体にあり、読み書きできる）です。公式アプリのイコライザー（プリセットはサーバー配信）とは別の仕組みで、プリセット 1〜9 の名前は分かりません。",
-                "マルチポイント接続・LDAC の切り替えではイヤホンが再起動します。このアプリは自動で接続し直します。",
-            ] {
-                ui.label(theme::caption(text).color(p.text_secondary));
-            }
-        });
     }
 }
 
@@ -815,33 +728,24 @@ fn fit_view(p: &Palette, f: Fit) -> (Mark, egui::Color32, String) {
     }
 }
 
-/// Confirmation for the multipoint/LDAC switch. `ldac_after` is the LDAC state the change leads to.
-pub(crate) fn reboot_confirm(title: String, ldac_after: bool, command: Command) -> Confirm {
-    let mut points = vec![
-        "イヤホンが再起動し、10秒ほど切断されます（このアプリは自動で再接続します）。".to_string(),
-        "スマホなど、ほかの機器もいったん切断されます。".to_string(),
-    ];
-    if ldac_after {
-        points.push("LDAC がオン、マルチポイント接続がオフになります（同時には使えません）。".into());
-        points.push("LDAC がオンのあいだはゲームモードを使えません。".into());
-        points.push(
-            "Windows は標準では LDAC に対応していないので、PC で聴く音は変わらない見込みです（LDAC 対応の Android スマホ向けの設定です）。"
-                .into(),
-        );
-    } else {
-        points.push("マルチポイント接続がオン、LDAC がオフになります。".into());
+/// Confirmation for switching between LDAC (`ldac`) and multipoint, which reboots the earbuds.
+pub(crate) fn reboot_confirm(ldac: bool) -> Confirm {
+    let mut points = vec!["イヤホンが再起動し、すべての機器との接続が 10 秒ほど切れます。".to_string()];
+    if ldac {
+        points.push("ゲームモードは使えなくなります。".into());
     }
-    Confirm { title, points, command }
+    Confirm {
+        title: format!("{}に切り替えますか？", if ldac { "LDAC " } else { "マルチポイント" }),
+        points,
+        action: "切り替える",
+        command: if ldac { Command::SetLdac(true) } else { Command::SetMultipoint(true) },
+    }
 }
 
 fn set_active(scenes: &mut [(u8, bool)], id: u8) {
     for s in scenes.iter_mut() {
         s.1 = s.0 == id;
     }
-}
-
-fn on_off(on: bool) -> &'static str {
-    if on { "オン" } else { "オフ" }
 }
 
 /// Short ANC scene labels. Names follow the official app's list for the Air6 Pro
@@ -883,8 +787,9 @@ fn frequency_label(hz: u16) -> String {
     }
 }
 
-/// Prompt languages checked on the Air6 Pro: English and Japanese.
-const VERIFIED_LANGUAGES: &[u8] = &[0, 3];
+/// Prompt languages offered: the ones checked on the Air6 Pro. The protocol knows more
+/// (`proto::VOICE_LANGUAGES`), but the earbuds may not have them.
+const LANGUAGES: &[u8] = &[3, 0];
 
 fn language_name(code: u8) -> &'static str {
     match code {

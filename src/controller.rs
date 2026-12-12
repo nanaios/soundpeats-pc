@@ -73,7 +73,8 @@ pub enum Connection {
 pub enum Event {
     Connection(Connection),
     State(DeviceState),
-    Error(String),
+    /// Something went wrong: a message for the user and, if known, the technical cause.
+    Error { message: String, detail: Option<String> },
     /// Progress message that is not an error (e.g. waiting for the earbuds to reboot).
     Notice(String),
     /// Bluetooth address of the earbuds, once the paired device was found.
@@ -154,6 +155,11 @@ impl Worker {
         (self.wake)();
     }
 
+    /// Reports a problem; `cause` is only shown on request.
+    fn fail(&self, message: &str, cause: Option<crate::Error>) {
+        self.emit(Event::Error { message: message.into(), detail: cause.map(|e| e.to_string()) });
+    }
+
     fn run(&mut self) {
         let mut last_battery = Instant::now();
         loop {
@@ -177,7 +183,10 @@ impl Worker {
                         self.connect(kind);
                         last_battery = Instant::now();
                     }
-                    Command::Disconnect => self.drop_link(None),
+                    Command::Disconnect => {
+                        self.dev = None;
+                        self.emit(Event::Connection(Connection::Disconnected));
+                    }
                     Command::Refresh => {
                         self.query_all(STATE_QUERIES);
                         self.query_eq();
@@ -242,7 +251,7 @@ impl Worker {
             let closed = dev.is_closed();
             self.apply(&frames);
             if closed {
-                self.drop_link(Some("イヤホンとの接続が切れました".into()));
+                self.lost_link(None);
             } else if last_battery.elapsed() >= BATTERY_POLL {
                 self.query_all(BATTERY_QUERIES);
                 last_battery = Instant::now();
@@ -258,26 +267,20 @@ impl Worker {
         self.state = DeviceState::default();
         self.emit(Event::Connection(Connection::Connecting(kind)));
         if self.address.is_none() {
-            let error = match crate::transport::find_paired() {
+            match crate::transport::find_paired() {
                 Ok(Some(address)) => {
                     self.address = Some(address);
                     self.emit(Event::Address(address));
-                    None
                 }
-                Ok(None) => Some(
-                    "ペアリング済みの SOUNDPEATS Air6 Pro が見つかりません。Windows の Bluetooth 設定でペアリングしてから、もう一度接続してください。"
-                        .to_string(),
-                ),
-                Err(e) => Some(format!("ペアリング済みのイヤホンを探せませんでした: {e}")),
-            };
-            if let Some(e) = error {
-                self.emit(Event::Error(e));
-                self.emit(Event::Connection(Connection::Disconnected));
-                return;
+                missing => {
+                    self.fail("イヤホンが見つかりません。Windows の Bluetooth 設定でペアリングしてください", missing.err());
+                    self.emit(Event::Connection(Connection::Disconnected));
+                    return;
+                }
             }
         }
         if let Err(e) = self.try_connect() {
-            self.emit(Event::Error(format!("接続できませんでした: {e}")));
+            self.fail("イヤホンに接続できませんでした。ケースから出して、もう一度接続してください", Some(e));
             self.emit(Event::Connection(Connection::Disconnected));
         }
     }
@@ -305,7 +308,7 @@ impl Worker {
     fn set_and_wait_for_reboot(&mut self, id: u16, value: u8) -> bool {
         // The write itself can take several seconds (the earbuds start rebooting before they
         // acknowledge it), so tell the GUI right away.
-        self.emit(Event::Notice("設定を送っています。イヤホンが再起動します…".into()));
+        self.emit(Event::Notice("イヤホンを再起動しています…".into()));
         if !self.exchange(id, &[value], SETTLE) {
             self.emit(Event::Notice(String::new()));
             return false;
@@ -314,7 +317,6 @@ impl Worker {
         self.state = DeviceState::default();
         self.emit(Event::State(self.state.clone()));
         self.emit(Event::Connection(Connection::Connecting(self.kind)));
-        self.emit(Event::Notice("イヤホンが再起動しています。再接続を待っています…".into()));
         let mut wait = RESTART_FIRST_WAIT;
         for attempt in 1..=RESTART_ATTEMPTS {
             // Commands other than Shutdown are dropped: the GUI disables its controls meanwhile.
@@ -330,7 +332,7 @@ impl Worker {
                 Err(_) if attempt < RESTART_ATTEMPTS => {}
                 Err(e) => {
                     self.emit(Event::Notice(String::new()));
-                    self.emit(Event::Error(format!("再起動後に再接続できませんでした: {e}")));
+                    self.fail("イヤホンに再接続できませんでした", Some(e));
                     self.emit(Event::Connection(Connection::Disconnected));
                 }
             }
@@ -338,13 +340,11 @@ impl Worker {
         false
     }
 
-    fn drop_link(&mut self, reason: Option<String>) {
-        if self.dev.take().is_some() || reason.is_some() {
-            if let Some(r) = reason {
-                self.emit(Event::Error(r));
-            }
-            self.emit(Event::Connection(Connection::Disconnected));
-        }
+    /// The link broke without the user asking for it.
+    fn lost_link(&mut self, cause: Option<crate::Error>) {
+        self.dev = None;
+        self.fail("イヤホンとの接続が切れました", cause);
+        self.emit(Event::Connection(Connection::Disconnected));
     }
 
     fn apply(&mut self, frames: &[Frame]) {
@@ -374,14 +374,14 @@ impl Worker {
                 frames.extend(answer.clone());
                 self.apply(&frames);
                 if closed {
-                    self.drop_link(Some("イヤホンとの接続が切れました".into()));
+                    self.lost_link(None);
                     return None;
                 }
                 Some(answer)
             }
             Err(e) => {
                 self.apply(&frames);
-                self.drop_link(Some(format!("送信できませんでした: {e}")));
+                self.lost_link(Some(e));
                 None
             }
         }
@@ -429,7 +429,7 @@ impl Worker {
     fn set_eq_preset(&mut self, id: u8) {
         if let Some(answer) = self.qtil(qtil::FEATURE_MUSIC_PROCESSING, qtil::EQ_SELECT, &[id]) {
             if answer.as_ref().is_none_or(qtil::is_error) {
-                self.emit(Event::Error("イコライザーを切り替えられませんでした".into()));
+                self.fail("イコライザーを切り替えられませんでした", None);
             }
             if self.settle(SETTLE) {
                 self.qtil(qtil::FEATURE_MUSIC_PROCESSING, qtil::EQ_GET_SELECTED, &[]);
@@ -444,7 +444,7 @@ impl Worker {
         let payload = qtil::user_gain_payload(band, db);
         if let Some(answer) = self.qtil(qtil::FEATURE_MUSIC_PROCESSING, qtil::EQ_SET_USER_GAINS, &payload) {
             if answer.as_ref().is_none_or(qtil::is_error) {
-                self.emit(Event::Error("イコライザーのゲインを変更できませんでした".into()));
+                self.fail("イコライザーを変更できませんでした", None);
             }
             if self.settle(SETTLE) {
                 self.qtil(qtil::FEATURE_MUSIC_PROCESSING, qtil::EQ_GET_USER_BANDS, &[band, band]);
@@ -472,18 +472,18 @@ impl Worker {
                 self.fit_started = Some(Instant::now());
                 self.fit_result_at = None;
             }
-            Some(_) => self.emit(Event::Error("フィット感検出を始められませんでした".into())),
+            Some(_) => self.fail("フィット感検出を始められませんでした", None),
         }
         self.emit(Event::State(self.state.clone()));
     }
 
-    fn stop_fit_test(&mut self, error: Option<String>) {
+    fn stop_fit_test(&mut self, error: Option<&str>) {
         self.state.fit_testing = false;
         self.fit_started = None;
         self.fit_result_at = None;
         self.qtil(qtil::FEATURE_EARBUD_FIT, qtil::FIT_SET_TEST, &[0]);
         if let Some(e) = error {
-            self.emit(Event::Error(e));
+            self.fail(e, None);
         }
         if self.dev.is_some() {
             self.emit(Event::State(self.state.clone()));
@@ -498,7 +498,7 @@ impl Worker {
         if self.fit_result_at.is_some_and(|t| t.elapsed() >= FIT_SETTLE) {
             self.stop_fit_test(None);
         } else if self.fit_result_at.is_none() && self.fit_started.is_some_and(|t| t.elapsed() >= FIT_TIMEOUT) {
-            self.stop_fit_test(Some("フィット感検出の結果が届きませんでした".into()));
+            self.stop_fit_test(Some("フィット感を測定できませんでした"));
         }
     }
 

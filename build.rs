@@ -1,5 +1,5 @@
-//! Embeds the icon and the version information (shown in the file's properties and in Task
-//! Manager) into soundpeats-pc.exe.
+//! Passes the display name to the code as `APP_NAME`, and embeds the icon and the version
+//! information (shown in the file's properties and in Task Manager) into soundpeats-pc.exe.
 
 use std::env;
 use std::path::PathBuf;
@@ -7,6 +7,9 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/app.ico");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    let app_name = display_name();
+    println!("cargo:rustc-env=APP_NAME={app_name}");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -34,12 +37,12 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "nanaios"
-      VALUE "FileDescription", "soundpeats-pc"
+      VALUE "FileDescription", "{app_name}"
       VALUE "FileVersion", "{version}"
       VALUE "InternalName", "soundpeats-pc"
       VALUE "LegalCopyright", "Copyright (c) 2026 nanaios. MIT License. Not affiliated with SOUNDPEATS."
       VALUE "OriginalFilename", "soundpeats-pc.exe"
-      VALUE "ProductName", "soundpeats-pc"
+      VALUE "ProductName", "{app_name}"
       VALUE "ProductVersion", "{version}"
     END
   END
@@ -53,4 +56,11 @@ END
     let path = PathBuf::from(var("OUT_DIR")).join("app.rc");
     std::fs::write(&path, rc).unwrap();
     embed_resource::compile_for(&path, ["soundpeats-pc"], embed_resource::NONE).manifest_optional().unwrap();
+}
+
+/// `display-name` under `[package.metadata]` in Cargo.toml.
+fn display_name() -> String {
+    let manifest = std::fs::read_to_string("Cargo.toml").expect("read Cargo.toml");
+    let value = manifest.lines().find_map(|l| l.strip_prefix("display-name = \"")?.strip_suffix('"'));
+    value.expect("display-name = \"...\" in Cargo.toml").to_string()
 }

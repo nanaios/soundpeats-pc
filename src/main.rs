@@ -19,7 +19,7 @@ use gui::pages::Page;
 use gui::theme::{self, Palette};
 use gui::updates::Updater;
 use gui::widgets::{self, Kind};
-use gui::{demo, icons};
+use gui::demo;
 use peats::controller::{Command, Connection, Controller, Event};
 use peats::state::DeviceState;
 use peats::transport::LinkKind;
@@ -39,10 +39,11 @@ fn main() -> eframe::Result {
     let height = env_f32("SOUNDPEATS_WINDOW_HEIGHT").unwrap_or(760.0);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SOUNDPEATS Air6 Pro")
+            .with_title(peats::APP_NAME)
             .with_inner_size([width, height])
             .with_min_inner_size([640.0, 480.0])
-            .with_icon(Arc::new(gui::app_icon::icon())),
+            // Nothing for eframe to set: the icon comes from the exe (gui/app_icon.rs).
+            .with_icon(Arc::new(egui::IconData::default())),
         ..Default::default()
     };
     eframe::run_native("soundpeats-pc", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
@@ -55,8 +56,10 @@ pub(crate) struct App {
     /// Bluetooth address of the paired earbuds, once the controller found them.
     address: Option<u64>,
     state: DeviceState,
-    error: Option<String>,
+    /// Last problem: the message and its technical cause.
+    error: Option<(String, Option<String>)>,
     notice: Option<String>,
+    /// When the state last changed (a screenshot waits for it to settle).
     updated: Option<Instant>,
     page: Page,
     /// Accent colors from Windows `(dark theme, light theme)`.
@@ -85,6 +88,8 @@ struct Shot {
 pub(crate) struct Confirm {
     title: String,
     points: Vec<String>,
+    /// Label of the button that goes ahead.
+    action: &'static str,
     command: Command,
 }
 
@@ -92,6 +97,8 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = cc.egui_ctx.clone();
         theme::install_fonts(&ctx);
+        #[cfg(windows)]
+        gui::app_icon::set_window_icon(cc);
         // SOUNDPEATS_THEME=light|dark overrides the Windows setting.
         let force = match std::env::var("SOUNDPEATS_THEME").as_deref() {
             Ok("light") => Some(Theme::Light),
@@ -116,16 +123,16 @@ impl App {
                 (Connection::Connecting(link), DeviceState::default(), None)
             }
         };
-        let (mut notice, mut error, mut confirm) = (None::<String>, None::<String>, None);
+        let (mut notice, mut error, mut confirm) = (None::<String>, None, None);
         match demo.as_deref() {
             Some("busy") => {
                 state.ring_left = Some(true);
                 state.fit_testing = true;
-                notice = Some("イヤホンの再起動を待っています（10 秒ほどかかります）…".to_string());
-                error = Some("BLE: GATT サービスを取得できませんでした（Unreachable）。".to_string());
+                notice = Some("イヤホンを再起動しています…".to_string());
+                error = Some(("イヤホンに接続できませんでした。ケースから出して、もう一度接続してください".to_string(), Some("GAIA GATT service not found (Unreachable)".to_string())));
             }
             Some("confirm") => {
-                confirm = Some(gui::pages::reboot_confirm("LDAC をオンにします".into(), true, Command::SetLdac(true)));
+                confirm = Some(gui::pages::reboot_confirm(true));
             }
             _ => {}
         }
@@ -185,7 +192,7 @@ impl App {
                     self.state = s;
                     self.updated = Some(Instant::now());
                 }
-                Event::Error(e) => self.error = Some(e),
+                Event::Error { message, detail } => self.error = Some((message, detail)),
                 Event::Notice(n) => self.notice = (!n.is_empty()).then_some(n),
                 Event::Address(a) => self.address = Some(a),
             }
@@ -208,12 +215,12 @@ impl App {
         let (dot, status) = self.status_text(&p);
         if compact {
             ui.vertical_centered(|ui| {
-                widgets::icon_badge(ui, icons::EARBUD, 40.0, p.accent).on_hover_text(format!("Air6 Pro — {status}"));
+                widgets::device_badge(ui, 40.0, p.accent).on_hover_text(format!("Air6 Pro — {status}"));
             });
         } else {
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
-                widgets::icon_badge(ui, icons::EARBUD, 40.0, p.accent);
+                widgets::device_badge(ui, 40.0, p.accent);
                 ui.add_space(2.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -233,16 +240,6 @@ impl App {
             }
         }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if !compact {
-                let text = match self.updated {
-                    Some(t) if self.connected() => format!("{} 秒前に読み込み", t.elapsed().as_secs()),
-                    _ => String::new(),
-                };
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    ui.label(theme::caption(text).color(p.text_tertiary));
-                });
-            }
             let about = Page::About;
             if widgets::nav_item(ui, about.icon(), about.label(), self.page == about, compact).clicked() {
                 self.page = about;
@@ -253,7 +250,7 @@ impl App {
     /// Status light color and text for the connection.
     pub(crate) fn status_text(&self, p: &Palette) -> (Color32, String) {
         match self.conn {
-            Connection::Connected(k) => (p.success, format!("接続中 · {}", link_short(k))),
+            Connection::Connected(_) => (p.success, "接続済み".into()),
             Connection::Connecting(_) => (p.caution, "接続しています…".into()),
             Connection::Disconnected => (p.strong, "未接続".into()),
         }
@@ -285,11 +282,7 @@ impl App {
                         ui.label(theme::subtitle(&c.title).color(p.text));
                         ui.add_space(4.0);
                         for point in &c.points {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(theme::body("•").color(p.text_secondary));
-                                ui.add(egui::Label::new(theme::body(point).color(p.text)).wrap());
-                            });
+                            ui.add(egui::Label::new(theme::body(point).color(p.text)).wrap());
                         }
                     });
                 Frame::new()
@@ -301,10 +294,10 @@ impl App {
                         let w = (ui.available_width() - 8.0) / 2.0;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            if widgets::button_width(ui, Kind::Accent, None, "続ける", w).clicked() {
+                            if widgets::button_width(ui, Kind::Accent, None, c.action, w).clicked() {
                                 decision = Some(true);
                             }
-                            if widgets::button_width(ui, Kind::Standard, None, "やめる", w).clicked() {
+                            if widgets::button_width(ui, Kind::Standard, None, "キャンセル", w).clicked() {
                                 decision = Some(false);
                             }
                         });
@@ -328,7 +321,6 @@ impl App {
             Command::SetRing { left: true, on } => self.state.ring_left = Some(on),
             Command::SetRing { left: false, on } => self.state.ring_right = Some(on),
             Command::SetDrainage(on) => self.state.drainage = Some(on),
-            Command::SetVoiceLanguage(code) if self.demo => self.state.voice_language = Some(code),
             _ => {}
         }
     }
@@ -382,8 +374,6 @@ impl eframe::App for App {
         });
 
         self.confirm_dialog(&ctx);
-        // Keep the "N 秒前" text moving.
-        ctx.request_repaint_after(Duration::from_secs(1));
         self.take_screenshot(&ctx);
     }
 }
@@ -419,14 +409,7 @@ impl App {
 
 pub(crate) fn link_name(k: LinkKind) -> &'static str {
     match k {
-        LinkKind::Ble => "BLE",
-        LinkKind::Spp => "SPP（クラシック）",
-    }
-}
-
-fn link_short(k: LinkKind) -> &'static str {
-    match k {
-        LinkKind::Ble => "BLE",
-        LinkKind::Spp => "SPP",
+        LinkKind::Ble => "Bluetooth LE",
+        LinkKind::Spp => "Bluetooth Classic",
     }
 }

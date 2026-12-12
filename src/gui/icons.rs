@@ -4,14 +4,12 @@
 pub const HOME: &str = "\u{E80F}";
 pub const EQUALIZER: &str = "\u{E9E9}";
 pub const HEADPHONE: &str = "\u{E7F6}";
-pub const EARBUD: &str = "\u{F4C0}";
 pub const EAR: &str = "\u{F270}";
 pub const BLUETOOTH: &str = "\u{E702}";
 pub const SETTINGS: &str = "\u{E713}";
 pub const REPAIR: &str = "\u{E90F}";
 pub const INFO: &str = "\u{E946}";
 pub const TOUCH: &str = "\u{E815}";
-pub const TOUCH_POINTER: &str = "\u{E7C9}";
 pub const VOLUME: &str = "\u{E767}";
 pub const AUDIO: &str = "\u{E8D6}";
 pub const REFRESH: &str = "\u{E72C}";

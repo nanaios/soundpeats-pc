@@ -1,6 +1,9 @@
 //! Control library for SOUNDPEATS earbuds (Air6 Pro, Qualcomm QCC3091). Unofficial: not
 //! made or endorsed by SOUNDPEATS.
 
+/// Name shown to the user, from `display-name` in Cargo.toml (see `build.rs`).
+pub const APP_NAME: &str = env!("APP_NAME");
+
 pub mod proto;
 pub mod state;
 

@@ -10,6 +10,7 @@ use eframe::egui::{self, Ui};
 use peats::update::{self, Release, Version};
 
 use super::icons;
+use super::pages::Page;
 use super::widgets::{self, Kind, Severity, setting_card};
 use crate::App;
 
@@ -19,10 +20,10 @@ pub enum Status {
     Checking,
     UpToDate,
     Available(Release),
-    Downloading(Release),
+    Downloading,
     /// The installer is running; the app is closing.
     Installing,
-    Failed(String),
+    Failed { message: &'static str, cause: String },
 }
 
 enum Done {
@@ -45,7 +46,7 @@ impl Updater {
     }
 
     fn busy(&self) -> bool {
-        matches!(self.status, Status::Checking | Status::Downloading(_) | Status::Installing)
+        matches!(self.status, Status::Checking | Status::Downloading | Status::Installing)
     }
 
     pub fn check(&mut self, ctx: &egui::Context, manual: bool) {
@@ -60,7 +61,7 @@ impl Updater {
     fn install(&mut self, ctx: &egui::Context) {
         let Status::Available(release) = &self.status else { return };
         let release = release.clone();
-        self.status = Status::Downloading(release.clone());
+        self.status = Status::Downloading;
         self.run(ctx, move || Done::Downloaded(update::download(&release).map_err(|e| e.to_string())));
     }
 
@@ -88,16 +89,16 @@ impl Updater {
                 self.dismissed = false;
             }
             Done::Checked(Ok(None)) => self.status = Status::UpToDate,
-            Done::Checked(Err(e)) if self.manual => self.status = Status::Failed(format!("更新を確認できませんでした: {e}")),
+            Done::Checked(Err(e)) if self.manual => self.status = Status::Failed { message: "更新を確認できませんでした", cause: e },
             Done::Checked(Err(_)) => self.status = Status::Idle,
             Done::Downloaded(Ok(path)) => match update::launch_installer(&path) {
                 Ok(()) => {
                     self.status = Status::Installing;
                     return true;
                 }
-                Err(e) => self.status = Status::Failed(format!("インストーラーを起動できませんでした: {e}")),
+                Err(e) => self.status = Status::Failed { message: "更新できませんでした", cause: e.to_string() },
             },
-            Done::Downloaded(Err(e)) => self.status = Status::Failed(format!("更新をダウンロードできませんでした: {e}")),
+            Done::Downloaded(Err(e)) => self.status = Status::Failed { message: "更新をダウンロードできませんでした", cause: e },
         }
         false
     }
@@ -114,9 +115,9 @@ impl Updater {
     }
 }
 
-/// Opens a release page in the default browser (only GitHub pages: the address comes from
-/// the network).
-fn open_release_page(url: &str) {
+/// Opens a GitHub page in the default browser (nothing else: the address of a release comes
+/// from the network).
+pub fn open_github(url: &str) {
     if url.starts_with("https://github.com/") {
         let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
     }
@@ -125,18 +126,18 @@ fn open_release_page(url: &str) {
 impl App {
     /// The bar above every page: a new release, the download, or what went wrong.
     pub(crate) fn update_bar(&mut self, ui: &mut Ui) -> bool {
-        let current = Version::current();
         let u = &mut self.updater;
         match &u.status {
-            Status::Available(r) if !u.dismissed => {
+            // The About page has a card for this.
+            Status::Available(r) if !u.dismissed && self.page != Page::About => {
                 let (mut install, mut details) = (false, false);
-                let text = format!("新しいバージョン {} があります（今は {current}）。", r.version);
-                let closed = widgets::info_bar(ui, Severity::Info, false, "更新", &text, true, |ui| {
+                let text = format!("バージョン {} に更新できます", r.version);
+                let closed = widgets::info_bar(ui, Severity::Info, false, &text, None, true, |ui| {
                     details = widgets::button(ui, Kind::Standard, None, "詳細").clicked();
-                    install = widgets::button(ui, Kind::Accent, None, "更新する").clicked();
+                    install = widgets::button(ui, Kind::Accent, None, "更新").clicked();
                 });
                 if details {
-                    open_release_page(&r.page_url);
+                    open_github(&r.page_url);
                 }
                 if install {
                     u.install(ui.ctx());
@@ -144,15 +145,11 @@ impl App {
                     u.dismissed = true;
                 }
             }
-            Status::Downloading(r) => {
-                let text = format!("バージョン {} をダウンロードしています…", r.version);
-                widgets::info_bar(ui, Severity::Info, true, "", &text, false, |_| {});
+            Status::Downloading | Status::Installing if self.page != Page::About => {
+                widgets::info_bar(ui, Severity::Info, true, "更新しています…", None, false, |_| {});
             }
-            Status::Installing => {
-                widgets::info_bar(ui, Severity::Info, true, "", "インストーラーを起動しました。アプリを閉じます…", false, |_| {});
-            }
-            Status::Failed(e) => {
-                if widgets::info_bar(ui, Severity::Error, false, "更新", e, true, |_| {}) {
+            Status::Failed { message, cause } => {
+                if widgets::info_bar(ui, Severity::Error, false, message, Some(cause), true, |_| {}) {
                     u.status = Status::Idle;
                 }
             }
@@ -165,19 +162,18 @@ impl App {
     pub(crate) fn update_card(&mut self, ui: &mut Ui) {
         let u = &mut self.updater;
         let description = match &u.status {
-            Status::Idle | Status::Failed(_) => "GitHub の公開リポジトリに新しいバージョンがないか確認します。".to_string(),
-            Status::Checking => "確認しています…".to_string(),
-            Status::UpToDate => "最新のバージョンです。".to_string(),
-            Status::Available(r) => format!("新しいバージョン {} があります。", r.version),
-            Status::Downloading(r) => format!("バージョン {} をダウンロードしています…", r.version),
-            Status::Installing => "インストーラーを起動しました。".to_string(),
+            Status::Idle | Status::Failed { .. } => None,
+            Status::Checking => Some("確認しています…".to_string()),
+            Status::UpToDate => Some("最新のバージョンです".to_string()),
+            Status::Available(r) => Some(format!("バージョン {} に更新できます", r.version)),
+            Status::Downloading | Status::Installing => Some("更新しています…".to_string()),
         };
         let (mut check, mut install) = (false, false);
         let busy = u.busy();
         let available = matches!(u.status, Status::Available(_));
-        setting_card(ui, icons::UPDATE, "更新", Some(&description), |ui| {
+        setting_card(ui, icons::UPDATE, "アプリの更新", description.as_deref(), |ui| {
             if available {
-                install = widgets::button(ui, Kind::Accent, None, "更新する").clicked();
+                install = widgets::button(ui, Kind::Accent, None, "更新").clicked();
             } else {
                 ui.add_enabled_ui(!busy, |ui| {
                     check = widgets::button(ui, Kind::Standard, None, "更新を確認").clicked();

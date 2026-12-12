@@ -5,11 +5,13 @@
 
 use std::ops::RangeInclusive;
 
+use eframe::emath::GuiRounding;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Margin, Mesh, Pos2, Rect, Response, Role, Sense,
     Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
+use super::app_icon;
 use super::icons;
 use super::theme::{self, Palette};
 
@@ -51,12 +53,14 @@ pub fn setting_row(ui: &mut Ui, icon: &str, header: &str, description: Option<&s
             let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, theme::icon_font(20.0), p.text);
             ui.add_space(8.0);
+            // A header on its own sits in the middle of the row, next to the icon.
+            let Some(d) = description else {
+                return ui.label(theme::body(header).color(p.text)).rect.height();
+            };
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(theme::body(header).color(p.text));
-                if let Some(d) = description {
-                    ui.label(theme::caption(d).color(p.text_secondary));
-                }
+                ui.label(theme::caption(d).color(p.text_secondary));
             })
             .response
             .rect
@@ -254,23 +258,32 @@ pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, selected: bool, compact: b
 
 // --- Selectors ----------------------------------------------------------------------------
 
+/// One choice of [`mode_tiles`]; `caption` may be empty.
+pub struct Tile<'a> {
+    pub icon: &'a str,
+    pub label: &'a str,
+    pub caption: &'a str,
+}
+
 /// Large tiles for picking one of a few modes (icon above the label). Returns the tile clicked.
-pub fn mode_tiles(ui: &mut Ui, items: &[(&str, &str)], selected: Option<usize>) -> Option<usize> {
+pub fn mode_tiles(ui: &mut Ui, items: &[Tile], selected: Option<usize>) -> Option<usize> {
     let p = Palette::of(ui.ctx());
     let gap = 8.0;
     let n = items.len() as f32;
     let width = ((ui.available_width() - gap * (n - 1.0)) / n).floor();
+    let captions = items.iter().any(|t| !t.caption.is_empty());
+    let (height, icon_y, label_y) = if captions { (96.0, -24.0, 6.0) } else { (76.0, -12.0, 17.0) };
     let mut picked = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        for (i, &(icon, label)) in items.iter().enumerate() {
+        for (i, tile) in items.iter().enumerate() {
             let on = selected == Some(i);
-            let (rect, resp) = ui.allocate_exact_size(vec2(width, 76.0), Sense::click());
-            resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), on, label));
+            let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+            resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), on, tile.label));
             let hovered = resp.hovered();
             let pressed = resp.is_pointer_button_down_on();
-            let (fill, stroke, fg) = if on {
-                (if hovered { p.accent_hover } else { p.accent }, Color32::TRANSPARENT, p.on_accent)
+            let (fill, stroke, fg, weak) = if on {
+                (if hovered { p.accent_hover } else { p.accent }, Color32::TRANSPARENT, p.on_accent, p.on_accent)
             } else {
                 let fill = if pressed {
                     p.control_pressed
@@ -279,12 +292,14 @@ pub fn mode_tiles(ui: &mut Ui, items: &[(&str, &str)], selected: Option<usize>) 
                 } else {
                     p.control
                 };
-                (fill, p.control_stroke, p.text)
+                (fill, p.control_stroke, p.text, p.text_secondary)
             };
             let painter = ui.painter();
+            let c = rect.center();
             painter.rect(rect, CornerRadius::same(6), fill, Stroke::new(1.0, stroke), StrokeKind::Inside);
-            painter.text(rect.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, icon, theme::icon_font(22.0), fg);
-            painter.text(rect.center() + vec2(0.0, 17.0), Align2::CENTER_CENTER, label, FontId::proportional(14.0), fg);
+            painter.text(c + vec2(0.0, icon_y), Align2::CENTER_CENTER, tile.icon, theme::icon_font(22.0), fg);
+            painter.text(c + vec2(0.0, label_y), Align2::CENTER_CENTER, tile.label, FontId::proportional(14.0), fg);
+            painter.text(c + vec2(0.0, 28.0), Align2::CENTER_CENTER, tile.caption, FontId::proportional(12.0), weak);
             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !on {
                 picked = Some(i);
             }
@@ -422,14 +437,15 @@ fn paint_status(painter: &egui::Painter, c: Pos2, color: Color32, mark: Mark, fg
     }
 }
 
-/// Windows "InfoBar": a tinted strip with a status icon (or a spinner when `busy`), a title,
-/// a message, optional actions and an optional close button. Returns whether it was closed.
+/// Windows "InfoBar": a tinted strip with a status icon (or a spinner when `busy`), a
+/// message, optional actions and an optional close button. `detail` (a technical cause) shows
+/// when pointing at the message. Returns whether it was closed.
 pub fn info_bar(
     ui: &mut Ui,
     severity: Severity,
     busy: bool,
-    title: &str,
     message: &str,
+    detail: Option<&str>,
     closable: bool,
     actions: impl FnOnce(&mut Ui),
 ) -> bool {
@@ -457,10 +473,10 @@ pub fn info_bar(
                         paint_status(ui.painter(), rect.center(), color, mark, p.on_accent);
                     }
                     ui.add_space(4.0);
-                    if !title.is_empty() {
-                        ui.label(theme::body_strong(title).color(p.text));
+                    let label = ui.label(theme::body(message).color(p.text));
+                    if let Some(d) = detail {
+                        label.on_hover_text(d);
                     }
-                    ui.label(theme::body(message).color(p.text));
                 },
                 |ui| {
                     if closable && button(ui, Kind::Subtle, Some(icons::CANCEL), "").on_hover_text("閉じる").clicked() {
@@ -481,13 +497,25 @@ pub fn status_dot(ui: &mut Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 4.0, color);
 }
 
-/// A rounded square with a glyph, tinted with `color` (used for the device in the pane).
-pub fn icon_badge(ui: &mut Ui, glyph: &str, size: f32, color: Color32) -> Response {
+/// The earbuds as a picture: an earbud on a rounded square tinted with `color`.
+pub fn device_badge(ui: &mut Ui, size: f32, color: Color32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(8), color.linear_multiply(0.16));
-    painter.text(rect.center(), Align2::CENTER_CENTER, glyph, theme::icon_font(size * 0.5), color);
+    ui.painter().rect_filled(rect, CornerRadius::same(8), color.linear_multiply(0.16));
+    paint_earbud(ui, rect.center(), size * 0.68, false, color);
     resp
+}
+
+/// The left or right earbud, as an icon.
+pub fn earbud(ui: &mut Ui, size: f32, left: bool, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_earbud(ui, rect.center(), size, left, color);
+}
+
+fn paint_earbud(ui: &Ui, center: Pos2, size: f32, left: bool, color: Color32) {
+    let name = if left { "earbud-left" } else { "earbud-right" };
+    let texture = app_icon::texture(ui.ctx(), name, size, |px| app_icon::earbud_rgba(px, left));
+    let rect = Rect::from_center_size(center, Vec2::splat(size)).round_to_pixels(ui.pixels_per_point());
+    ui.painter().image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), color);
 }
 
 /// Thin progress bar (battery levels).

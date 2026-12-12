@@ -1,4 +1,4 @@
-﻿; Installer for soundpeats-pc (Inno Setup 6). Built by scripts/release.ps1, which passes the
+﻿; Installer for the app (Inno Setup 6). Built by scripts/release.ps1, which passes the
 ; version:  ISCC /DAppVersion=0.2.0 installer\soundpeats-pc.iss
 ;
 ; Installs for the current user only (no administrator rights) into
@@ -8,18 +8,23 @@
 #ifndef AppVersion
   #error Pass the version: ISCC /DAppVersion=x.y.z installer\soundpeats-pc.iss
 #endif
+; The name shown to the user: `display-name` in Cargo.toml, which build.rs puts into the exe.
+#define AppExe "soundpeats-pc.exe"
+#define AppName GetStringFileInfo(AddBackslash(SourcePath) + "..\target\release\" + AppExe, "ProductName")
+#if AppName == ""
+  #error Build the exe first: cargo build --release
+#endif
 
 [Setup]
 ; Identifies the installed app across versions. Never change it.
 AppId={{1F638943-5297-4263-B542-275115E8AA43}
-AppName=soundpeats-pc
+AppName={#AppName}
 AppVersion={#AppVersion}
-AppVerName=soundpeats-pc {#AppVersion}
+AppVerName={#AppName} {#AppVersion}
 AppPublisher=nanaios
 AppPublisherURL=https://github.com/nanaios/soundpeats-pc
 AppSupportURL=https://github.com/nanaios/soundpeats-pc/issues
 AppUpdatesURL=https://github.com/nanaios/soundpeats-pc/releases
-AppComments=Unofficial app for the SOUNDPEATS Air6 Pro earbuds
 VersionInfoVersion={#AppVersion}
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\soundpeats-pc
@@ -27,8 +32,8 @@ DisableProgramGroupPage=yes
 OutputDir=..\target\installer
 OutputBaseFilename=soundpeats-pc-setup-{#AppVersion}
 SetupIconFile=..\assets\app.ico
-UninstallDisplayIcon={app}\soundpeats-pc.exe
-UninstallDisplayName=soundpeats-pc
+UninstallDisplayIcon={app}\{#AppExe}
+UninstallDisplayName={#AppName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -43,17 +48,22 @@ MinVersion=10.0
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "デスクトップにショートカットを作る"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
-Source: "..\target\release\soundpeats-pc.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\target\release\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
+[InstallDelete]
+; Shortcuts of 0.1.0, which had another name.
+Type: files; Name: "{autoprograms}\soundpeats-pc.lnk"
+Type: files; Name: "{autodesktop}\soundpeats-pc.lnk"
+
 [Icons]
-Name: "{autoprograms}\soundpeats-pc"; Filename: "{app}\soundpeats-pc.exe"; Comment: "SOUNDPEATS Air6 Pro を操作する（非公式）"
-Name: "{autodesktop}\soundpeats-pc"; Filename: "{app}\soundpeats-pc.exe"; Tasks: desktopicon
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
 ; Not marked skipifsilent: after an update (/SILENT) the app starts again by itself.
-Filename: "{app}\soundpeats-pc.exe"; Description: "soundpeats-pc を起動する"; Flags: nowait postinstall
+Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall
