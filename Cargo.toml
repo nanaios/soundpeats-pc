@@ -61,3 +61,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[profile.release]
+# Without the symbol table: the GNU toolchain puts the path of the build folder into names.
+strip = true

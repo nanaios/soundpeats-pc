@@ -5,7 +5,7 @@ Builds the installer, and with -Publish puts it on GitHub as a release.
 
 .DESCRIPTION
 The version comes from Cargo.toml. Steps:
-  1. cargo build --release --locked
+  1. cargo build --release --locked, without the paths of this PC in the exe
   2. target\release\THIRD_PARTY_LICENSES.txt (scripts\third-party-licenses.ps1)
   3. target\installer\soundpeats-pc-setup-<version>.exe (Inno Setup, installer\soundpeats-pc.iss)
      and its .sha256, which the app's updater checks the download against
@@ -25,6 +25,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+$rustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location $root
 try {
     $version = (Select-String -LiteralPath Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
@@ -41,10 +42,17 @@ try {
         if (git ls-remote --tags origin "refs/tags/$tag") { throw "Tag $tag exists on GitHub already." }
     }
 
+    # Panic messages name source files. Those of the crates are in the user's folder, so the exe
+    # would tell the user name.
+    $cargoHome = $env:CARGO_HOME ? $env:CARGO_HOME : (Join-Path $env:USERPROFILE '.cargo')
+    $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$root=app" -join [char]0x1F
     $cargoArgs = @('build', '--release', '--locked')
     if ($Offline) { $cargoArgs += '--offline' }
     cargo @cargoArgs
     if ($LASTEXITCODE) { throw 'cargo build failed' }
+    $exe = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes("$root\target\release\soundpeats-pc.exe"))
+    $user = [regex]::Escape((Split-Path $env:USERPROFILE -Leaf))
+    if ($exe -match "(?i)users[\\/_]$user[\\/_].{0,60}") { throw "The exe tells the user name: $($Matches[0])" }
 
     & (Join-Path $PSScriptRoot 'third-party-licenses.ps1') -Output target\release\THIRD_PARTY_LICENSES.txt -Offline:$Offline
 
@@ -76,5 +84,6 @@ try {
         Write-Host 'Built locally. Run with -Publish to release it.'
     }
 } finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags
     Pop-Location
 }
