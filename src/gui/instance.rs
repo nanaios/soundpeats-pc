@@ -94,7 +94,11 @@ impl FirstInstance {
     /// Waits for requests on a thread of its own, for as long as the app runs.
     pub fn listen(self, on_request: impl Fn(Request) + Send + 'static) {
         let spawned = thread::Builder::new().name("instance".into()).spawn(move || {
-            let handles = [self.show.get(), self.quit.get()];
+            // The whole of `self`: a closure that named only the events would take only them
+            // (edition 2021 captures fields), and the mutex would be closed right away, so a
+            // later copy would see none running.
+            let first = self;
+            let handles = [first.show.get(), first.quit.get()];
             loop {
                 let woke = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
                 match woke.0.wrapping_sub(WAIT_OBJECT_0.0) {
