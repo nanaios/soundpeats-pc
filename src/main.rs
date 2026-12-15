@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, Shadow, Stroke, StrokeKind, Theme};
 use gui::pages::Page;
+use gui::resident::Resident;
 use gui::theme::{self, Palette};
 use gui::updates::Updater;
 use gui::widgets::{self, Kind};
@@ -37,7 +38,26 @@ fn env_f32(key: &str) -> Option<f32> {
     std::env::var(key).ok().and_then(|v| v.parse().ok())
 }
 
+/// Ends the running copy of the app and waits until it is gone. The installer uses it before
+/// an update or an uninstall, as closing the window only hides it in the tray.
+const QUIT_OPTION: &str = "--quit";
+
 fn main() -> eframe::Result {
+    if std::env::args_os().any(|arg| arg == QUIT_OPTION) {
+        #[cfg(windows)]
+        gui::instance::quit_running();
+        return Ok(());
+    }
+    // A copy already running shows its window instead. Screenshots (SOUNDPEATS_SCREENSHOT)
+    // run beside it.
+    #[cfg(windows)]
+    let first = match std::env::var_os("SOUNDPEATS_SCREENSHOT") {
+        Some(_) => None,
+        None => match gui::instance::claim_or_show() {
+            Some(first) => first,
+            None => return Ok(()),
+        },
+    };
     // SOUNDPEATS_WINDOW_WIDTH / _HEIGHT: window size (e.g. for a tall debug screenshot).
     let width = env_f32("SOUNDPEATS_WINDOW_WIDTH").unwrap_or(1040.0);
     let height = env_f32("SOUNDPEATS_WINDOW_HEIGHT").unwrap_or(760.0);
@@ -50,7 +70,24 @@ fn main() -> eframe::Result {
             .with_icon(Arc::new(egui::IconData::default())),
         ..Default::default()
     };
-    eframe::run_native("soundpeats-pc", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native(
+        "soundpeats-pc",
+        options,
+        Box::new(move |cc| {
+            let app = App::new(cc);
+            #[cfg(windows)]
+            if let Some(first) = first {
+                let send = app.resident.sender(&cc.egui_ctx);
+                first.listen(move |request| {
+                    send(match request {
+                        gui::instance::Request::Show => gui::resident::Signal::Show,
+                        gui::instance::Request::Quit => gui::resident::Signal::Quit,
+                    })
+                });
+            }
+            Ok(Box::new(app))
+        }),
+    )
 }
 
 pub(crate) struct App {
@@ -87,6 +124,8 @@ pub(crate) struct App {
     shot: Option<Shot>,
     /// Update check and installation (see `gui/updates.rs`).
     updater: Updater,
+    /// Staying in the tray when the window is closed (see `gui/resident.rs`).
+    resident: Resident,
 }
 
 struct Shot {
@@ -124,6 +163,10 @@ impl App {
             Ok("light") => ctx.set_theme(Theme::Light),
             Ok("dark") => ctx.set_theme(Theme::Dark),
             _ => {}
+        }
+        // Screenshots leave the tray and the saved settings alone.
+        if std::env::var_os("SOUNDPEATS_SCREENSHOT").is_none() {
+            app.resident = Resident::start(ctx);
         }
         if let Some(page) = std::env::var("SOUNDPEATS_PAGE").ok().and_then(|p| Page::from_name(&p)) {
             app.page = page;
@@ -173,6 +216,7 @@ impl App {
             started: Instant::now(),
             shot: None,
             updater: Updater::new(),
+            resident: Resident::off(),
         }
     }
 
@@ -186,7 +230,7 @@ impl App {
         self.send(Command::Set(setting));
     }
 
-    fn poll_events(&mut self, ctx: &egui::Context) {
+    pub(crate) fn poll_events(&mut self, ctx: &egui::Context) {
         while let Some(ev) = self.ctl.event(Duration::ZERO) {
             match ev {
                 Event::Connection(c) => {
@@ -377,6 +421,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.background(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
@@ -385,12 +433,9 @@ impl eframe::App for App {
 impl App {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Also in `background` (eframe calls it first); the tests drive only `draw`.
         self.poll_events(&ctx);
         self.play_scene(&ctx);
-        if self.updater.poll() {
-            // The installer replaces the exe and starts the app again.
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
         let p = match ctx.theme() {
             Theme::Dark => Palette::dark(self.accents.0),
             Theme::Light => Palette::light(self.accents.1),

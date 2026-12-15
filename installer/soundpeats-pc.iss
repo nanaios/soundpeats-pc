@@ -67,3 +67,36 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 [Run]
 ; Not marked skipifsilent: after an update (/SILENT) the app starts again by itself.
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall
+
+[UninstallDelete]
+; The app's own settings (src/gui/prefs.rs). The earbuds keep theirs.
+Type: filesandordirs; Name: "{userappdata}\soundpeats-pc"
+
+[Code]
+// Runs the app with an option and waits until it is done.
+procedure RunApp(ExePath, Option: String);
+var
+  ResultCode: Integer;
+begin
+  Exec(ExePath, Option, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+// Before an update, ends the running app: it stays in the tray when its window is closed, so
+// CloseApplications alone may not end it. The exe about to be installed is used, as an older
+// one may not know "--quit" (0.3.0 and earlier do not stay in the tray, and CloseApplications
+// ends them).
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if WizardForm.PrevAppDir = '' then
+    Exit;
+  ExtractTemporaryFile('{#AppExe}');
+  RunApp(ExpandConstant('{tmp}\{#AppExe}'), '--quit');
+end;
+
+// Before an uninstall, ends the app running in the tray, so its exe can be removed.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if (CurUninstallStep = usUninstall) and FileExists(ExpandConstant('{app}\{#AppExe}')) then
+    RunApp(ExpandConstant('{app}\{#AppExe}'), '--quit');
+end;

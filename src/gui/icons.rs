@@ -30,6 +30,7 @@ pub const LIGHTBULB: &str = "\u{EA80}";
 pub const POWER: &str = "\u{E7E8}";
 pub const LOCK: &str = "\u{E72E}";
 pub const COPY: &str = "\u{E8C8}";
+pub const MINIMIZE: &str = "\u{E921}";
 
 /// Battery0 … Battery10.
 const BATTERY: [&str; 11] = [
