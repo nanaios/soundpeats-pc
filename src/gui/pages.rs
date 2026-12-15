@@ -829,6 +829,18 @@ impl App {
             );
         });
         self.update_card(ui);
+        let mut resident = self.resident.enabled();
+        setting_card(
+            ui,
+            icons::MINIMIZE,
+            "閉じてもトレイに常駐",
+            Some("ウィンドウを閉じても終了せず、イヤホンにつないだままにします。トレイのアイコンから開いたり、終了したりできます"),
+            |ui| {
+                if widgets::toggle(ui, &mut resident).changed() {
+                    self.set_resident(&ui.ctx().clone(), resident);
+                }
+            },
+        );
 
         section(ui, "デバイス");
         let address = self.address().map_or("—".to_string(), peats::format_address);
