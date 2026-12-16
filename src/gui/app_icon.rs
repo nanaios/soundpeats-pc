@@ -126,9 +126,9 @@ pub fn ico() -> Vec<u8> {
 }
 
 /// One icon image: BITMAPINFOHEADER, BGRA rows bottom-up, then the 1-bit mask (set where the
-/// pixel is fully transparent, for programs that ignore the alpha channel).
-#[cfg(test)]
-fn ico_bitmap(size: usize) -> Vec<u8> {
+/// pixel is fully transparent, for programs that ignore the alpha channel). Also what
+/// `CreateIconFromResourceEx` takes, for an icon of any size drawn on the spot (`tray.rs`).
+pub fn ico_bitmap(size: usize) -> Vec<u8> {
     let rgba = rgba(size);
     let mask_row = size.div_ceil(32) * 4;
     let mut out = Vec::with_capacity(40 + size * size * 4 + mask_row * size);
