@@ -13,5 +13,6 @@ mod tests;
 pub mod theme;
 #[cfg(windows)]
 pub mod tray;
+pub mod tray_menu;
 pub mod updates;
 pub mod widgets;

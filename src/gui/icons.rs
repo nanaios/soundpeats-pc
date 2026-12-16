@@ -31,6 +31,8 @@ pub const POWER: &str = "\u{E7E8}";
 pub const LOCK: &str = "\u{E72E}";
 pub const COPY: &str = "\u{E8C8}";
 pub const MINIMIZE: &str = "\u{E921}";
+pub const OPEN_WINDOW: &str = "\u{E8A7}";
+pub const CHECK: &str = "\u{E73E}";
 
 /// Battery0 … Battery10.
 const BATTERY: [&str; 11] = [

@@ -1,9 +1,9 @@
 //! The icon in the notification area (the "tray"), drawn by Windows.
 //!
 //! It lives on a thread of its own with a hidden window that gets the icon's messages, so it
-//! answers even while eframe's window is hidden. A left click asks for the window, a right
-//! click opens a Windows menu ("開く", "終了"), and what happens is handed to the app through
-//! the callback given to [`Tray::new`].
+//! answers even while eframe's window is hidden. A left click asks for the window and a right
+//! click for the menu, which the app draws itself (`tray_menu.rs`): what happens is handed to
+//! the app through the callback given to [`Tray::new`].
 //!
 //! Only `windows` is used, no tray crate: the app talks to Win32 directly elsewhere too, and a
 //! balloon (`NIF_INFO`), which Windows 10 and 11 show as a notification under the app's name,
@@ -15,28 +15,28 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos,
-    GetMessageW, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetMenuDefaultItem,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_NULL, WM_APP, WNDCLASSW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, FindWindowExW, GetCursorPos, GetWindowThreadProcessId, GetMessageW, HICON, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SM_CXSMICON, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WNDCLASSW, WS_OVERLAPPED,
 };
-use windows::core::{PCSTR, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 /// What the user did with the icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
-    /// Left click, the menu's "開く", or a click on the balloon.
+    /// Left click, Enter on the icon, or a click on the balloon.
     Show,
-    /// The menu's "終了".
-    Quit,
+    /// Right click (or the menu key): open the menu with its corner at this point, in pixels
+    /// on the screen.
+    Menu { x: i32, y: i32 },
 }
 
 /// Windows sends the icon's mouse events with this message.
@@ -45,8 +45,6 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_REFRESH: u32 = WM_APP + 2;
 /// `NIN_SELECT | NINF_KEY`: Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
-const MENU_OPEN: usize = 1;
-const MENU_QUIT: usize = 2;
 
 /// What the icon shows. The app writes it; the tray thread reads it on [`WM_REFRESH`].
 #[derive(Default)]
@@ -96,7 +94,6 @@ impl Tray {
                 });
                 let _ = tx.send(hwnd.filter(|_| added).map(|h| h.0 as isize));
                 if added {
-                    unsafe { allow_dark_menus() };
                     unsafe { run_messages() };
                 }
                 let _ = unsafe { DestroyIcon(icon) };
@@ -253,44 +250,26 @@ fn send(event: TrayEvent) {
     });
 }
 
-/// The Windows menu of the icon, at `(x, y)` on the screen.
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32) {
+/// Lets Windows 11 round the corners of this process's top-level window with this title and
+/// draw its border, as on its own menus. Does nothing on Windows 10.
+pub fn round_corners(title: &str) {
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("開く"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("終了"));
-        // Bold, as what a left click does.
-        let _ = SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
-        // Without this the menu stays open when the user clicks elsewhere.
-        let _ = SetForegroundWindow(hwnd);
-        let picked = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, x, y, hwnd, None);
-        // Also from Microsoft's notes on TrackPopupMenu: lets the next menu work.
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        match picked.0 as usize {
-            MENU_OPEN => send(TrayEvent::Show),
-            MENU_QUIT => send(TrayEvent::Quit),
-            _ => {}
-        }
-    }
-}
-
-/// Lets Windows draw the menu dark when apps are set to dark. These are undocumented entries
-/// of uxtheme.dll (by number: 135 `SetPreferredAppMode`, 136 `FlushMenuThemes`) that Windows
-/// 10 1903 and later have; Explorer, Notepad++ and many tray apps use them. If they are
-/// missing the menu is simply light.
-unsafe fn allow_dark_menus() {
-    unsafe {
-        let Ok(uxtheme) = LoadLibraryW(w!("uxtheme.dll")) else { return };
-        if let Some(set_preferred_app_mode) = GetProcAddress(uxtheme, PCSTR(135 as _)) {
-            let set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_preferred_app_mode);
-            // 1: AllowDark, follow the Windows setting.
-            set_preferred_app_mode(1);
-        }
-        if let Some(flush_menu_themes) = GetProcAddress(uxtheme, PCSTR(136 as _)) {
-            let flush_menu_themes: unsafe extern "system" fn() = std::mem::transmute(flush_menu_themes);
-            flush_menu_themes();
+        let title = HSTRING::from(title);
+        let mut after = None;
+        while let Ok(hwnd) = FindWindowExW(None, after, PCWSTR::null(), &title) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == std::process::id() {
+                let preference = DWMWCP_ROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&raw const preference).cast(),
+                    size_of_val(&preference) as u32,
+                );
+                return;
+            }
+            after = Some(hwnd);
         }
     }
 }
@@ -325,7 +304,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                                 (x, y) = (p.x, p.y);
                             }
                         }
-                        show_menu(hwnd, x, y);
+                        send(TrayEvent::Menu { x, y });
                     }
                     _ => {}
                 }
