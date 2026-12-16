@@ -92,13 +92,15 @@ fn main() -> eframe::Result {
     )
 }
 
-/// Drawing goes through wgpu, with DirectX 12 on Windows (`WGPU_BACKEND` chooses another).
+/// Drawing goes through wgpu on DirectX 12, the only backend built in (Cargo.toml).
 ///
 /// The tray menu (`gui/tray_menu.rs`) is shown off screen first and then moved into place.
 /// With OpenGL (glow, up to 0.3.0) and with Vulkan the window then showed white for a few
 /// frames each time (11 of 12 openings with OpenGL, on the author's Intel Iris Xe);
 /// factorio-launcher found the same with Vulkan. With DirectX 12: 0 of 12. DirectX 12 comes with
 /// Windows 10 and later and draws in software where no GPU supports it.
+///
+/// `WGPU_BACKEND` is not followed, as no other backend is there to pick.
 ///
 /// Leaving OpenGL out also avoids wgpu's hidden helper window for it, which answered no
 /// messages and so kept the Restart Manager (the installer) from closing the app
@@ -109,7 +111,7 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     if cfg!(windows)
         && let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup
     {
-        setup.instance_descriptor.backends = Backends::from_env().unwrap_or(Backends::DX12);
+        setup.instance_descriptor.backends = Backends::DX12;
     }
     options
 }

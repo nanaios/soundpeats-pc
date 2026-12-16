@@ -26,11 +26,14 @@ embed-resource = "3"
 
 [dependencies]
 # Default features pull in `egui_system_font_provider`; Japanese glyphs are loaded from
-# C:\Windows\Fonts at startup instead (see src/gui/theme.rs). Drawn with wgpu, on DirectX 12
-# (`wgpu_options` in src/main.rs): with OpenGL the tray menu flashed white when it opened.
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "clipboard"] }
+# C:\Windows\Fonts at startup instead (see src/gui/theme.rs). Drawn with wgpu on DirectX 12
+# only (`wgpu` below, `wgpu_options` in src/main.rs): with OpenGL the tray menu flashed white
+# when it opened.
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu_no_default_features", "clipboard"] }
 
 [target.'cfg(windows)'.dependencies]
+# The version eframe uses, with no backend but DirectX 12 (no Vulkan, no OpenGL): a smaller exe.
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
 # The window's handle, to set its icon (src/gui/app_icon.rs).
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
