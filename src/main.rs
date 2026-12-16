@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, Shadow, Stroke, StrokeKind, Theme};
 use gui::pages::Page;
 use gui::resident::Resident;
+use gui::tray_menu::TrayMenu;
 use gui::theme::{self, Palette};
 use gui::updates::Updater;
 use gui::widgets::{self, Kind};
@@ -126,6 +127,8 @@ pub(crate) struct App {
     updater: Updater,
     /// Staying in the tray when the window is closed (see `gui/resident.rs`).
     resident: Resident,
+    /// The tray icon's menu, while open (see `gui/tray_menu.rs`).
+    tray_menu: Option<TrayMenu>,
 }
 
 struct Shot {
@@ -217,6 +220,7 @@ impl App {
             shot: None,
             updater: Updater::new(),
             resident: Resident::off(),
+            tray_menu: None,
         }
     }
 
@@ -476,6 +480,7 @@ impl App {
         });
 
         self.confirm_dialog(&ctx);
+        self.show_tray_menu(&ctx);
         self.take_screenshot(&ctx);
     }
 

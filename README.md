@@ -59,7 +59,7 @@ SOUNDPEATS の名前でペアリングされているイヤホンに接続しま
 
 ウィンドウを閉じてもアプリは終了せず、通知領域（トレイ）にアイコンを残して、イヤホンにつないだまま動き続けます。
 
-- アイコンを左クリックするとウィンドウが開きます。右クリックのメニューから「開く」「終了」を選べます
+- アイコンを左クリックするとウィンドウが開きます。右クリックすると Windows 11 風のメニューが開き、イヤホンの残量を見たり、ノイズキャンセリング・外音取り込み・オフを切り替えたり、「開く」「終了」を選んだりできます
 - アイコンにマウスを乗せると、イヤホンの名前とバッテリー残量が出ます
 - 動いている間にもう一度起動すると、2 つ目は起動せず、動いているほうのウィンドウが開きます
 - 「情報」ページの「閉じてもトレイに常駐」をオフにすると、ウィンドウを閉じたときに終了します。この設定は `%APPDATA%\soundpeats-pc\settings.ini` に保存し、アンインストールで消えます
@@ -95,7 +95,7 @@ cargo build --release
 | `src\transport.rs`、`src\sim.rs` | Windows の Bluetooth と、模擬イヤホン |
 | `src\controller.rs` | Bluetooth 用のスレッド。画面とはコマンドとイベントでやり取りする |
 | `src\gui\` | 画面 |
-| `src\gui\resident.rs`、`tray.rs`、`instance.rs` | トレイへの常駐、トレイのアイコン、2 つ目を起動させない仕組み |
+| `src\gui\resident.rs`、`tray.rs`、`tray_menu.rs`、`instance.rs` | トレイへの常駐、トレイのアイコン、その右クリックのメニュー、2 つ目を起動させない仕組み |
 
 機種を追加するには:
 
@@ -125,6 +125,7 @@ pwsh scripts\release.ps1 -Publish   # タグ v<バージョン> を付けて Git
 | `SOUNDPEATS_THEME=light` / `dark` | Windows の設定に関係なく、ライト / ダークで表示する |
 | `SOUNDPEATS_PAGE=about` など | 起動時に開くページ |
 | `SOUNDPEATS_SCREENSHOT=out.png` | 読み込みが終わったらウィンドウを PNG に保存して終了する |
+| `SOUNDPEATS_TRAY_MENU=<x>,<y>` | 起動の 1.5 秒後に、トレイのメニューを画面のその位置（画素）に開く。アイコンを右クリックせずに見るため |
 | `SOUNDPEATS_SETTINGS=<ファイル>` | アプリの設定（常駐するか）を読み書きするファイル。デバッグ版の既定は `%APPDATA%\soundpeats-pc\settings-dev.ini` |
 | `PEATS_TRACE=1` | 送受信したバイト列を表示する |
 

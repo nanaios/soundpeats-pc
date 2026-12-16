@@ -2,6 +2,7 @@
 //! connected to the earbuds) until "終了" in the tray's menu.
 //!
 //! Modelled on factorio-launcher (github.com/nanaios/factorio-launcher), which does the same:
+//! * The tray icon's menu is drawn by the app (`tray_menu.rs`).
 //! * On by default; "閉じてもトレイに常駐" on the 情報 page turns it off, at once, with the
 //!   tray icon.
 //! * The first time the window hides, a notification says where the app went.
@@ -27,6 +28,8 @@ use crate::App;
 pub enum Signal {
     Show,
     Quit,
+    /// Open the tray menu at this point, in pixels on the screen.
+    Menu { x: i32, y: i32 },
 }
 
 pub struct Resident {
@@ -65,6 +68,19 @@ impl Resident {
         resident.prefs_path = Prefs::path();
         resident.prefs = resident.prefs_path.as_deref().map(Prefs::load).unwrap_or_default();
         resident.apply(ctx);
+        // SOUNDPEATS_TRAY_MENU=x,y: open the tray menu there (pixels) a moment after starting,
+        // to look at it without clicking the icon.
+        let at = std::env::var("SOUNDPEATS_TRAY_MENU").ok().and_then(|v| {
+            let (x, y) = v.split_once(',')?;
+            Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+        });
+        if let Some((x, y)) = at {
+            let send = resident.sender(ctx);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                send(Signal::Menu { x, y });
+            });
+        }
         resident
     }
 
@@ -93,7 +109,7 @@ impl Resident {
                 self.tray = Tray::new(peats::APP_NAME, move |event| {
                     send(match event {
                         TrayEvent::Show => Signal::Show,
-                        TrayEvent::Quit => Signal::Quit,
+                        TrayEvent::Menu { x, y } => Signal::Menu { x, y },
                     })
                 });
             }
@@ -145,6 +161,7 @@ impl App {
             match signal {
                 Signal::Show => self.show_window(ctx),
                 Signal::Quit => self.quit(ctx),
+                Signal::Menu { x, y } => self.open_tray_menu(ctx, x, y),
             }
         }
         self.hide_on_close(ctx);
@@ -160,7 +177,7 @@ impl App {
     }
 
     /// Brings the window back, also when minimized, in front of the others.
-    fn show_window(&mut self, ctx: &egui::Context) {
+    pub(crate) fn show_window(&mut self, ctx: &egui::Context) {
         self.resident.hidden = false;
         for command in [ViewportCommand::Visible(true), ViewportCommand::Minimized(false), ViewportCommand::Focus] {
             ctx.send_viewport_cmd(command);
