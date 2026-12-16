@@ -19,11 +19,11 @@ use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_LARGE_ICON, NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, FindWindowExW, GetCursorPos, GetWindowThreadProcessId, GetMessageW, HICON, IDI_APPLICATION, IMAGE_ICON,
+    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, FindWindowExW, GetCursorPos, GetWindowThreadProcessId, GetMessageW, HICON, IDI_APPLICATION, IMAGE_ICON,
     LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SM_CXSMICON, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WNDCLASSW, WS_OVERLAPPED,
 };
@@ -67,6 +67,8 @@ struct Local {
     on_event: Box<dyn Fn(TrayEvent)>,
     texts: Arc<Mutex<Texts>>,
     icon: HICON,
+    /// The large icon of the balloon's notification.
+    balloon_icon: HICON,
     /// Sent to every top-level window when Explorer (and the taskbar) starts again.
     taskbar_created: u32,
 }
@@ -87,9 +89,11 @@ impl Tray {
             .spawn(move || {
                 let hwnd = unsafe { create_window() };
                 let icon = unsafe { small_icon() };
+                let balloon_icon = unsafe { large_icon() };
                 let added = hwnd.as_ref().is_some_and(|&hwnd| {
                     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-                    LOCAL.set(Some(Local { on_event: Box::new(on_event), texts: shared, icon, taskbar_created }));
+                    let on_event = Box::new(on_event);
+                    LOCAL.set(Some(Local { on_event, texts: shared, icon, balloon_icon, taskbar_created }));
                     unsafe { add_icon(hwnd) }
                 });
                 let _ = tx.send(hwnd.filter(|_| added).map(|h| h.0 as isize));
@@ -97,6 +101,7 @@ impl Tray {
                     unsafe { run_messages() };
                 }
                 let _ = unsafe { DestroyIcon(icon) };
+                let _ = unsafe { DestroyIcon(balloon_icon) };
             })
             .ok()?;
         let hwnd = rx.recv().ok().flatten();
@@ -184,6 +189,17 @@ unsafe fn small_icon() -> HICON {
     }
 }
 
+/// The app's icon for the notification, drawn at this screen's scale from its original
+/// drawing (`app_icon.rs`) rather than taken from the exe's few fixed sizes: 64 pixels at
+/// 100 %, which Windows scales down to the size it shows.
+unsafe fn large_icon() -> HICON {
+    let size = (64 * unsafe { GetDpiForSystem() }).div_ceil(96) as usize;
+    let bits = super::app_icon::ico_bitmap(size);
+    // 0x00030000: the format of icons since Windows 3.0, as in .ico files.
+    let drawn = unsafe { CreateIconFromResourceEx(&bits, true, 0x0003_0000, size as i32, size as i32, LR_DEFAULTCOLOR) };
+    drawn.unwrap_or_else(|_| unsafe { small_icon() })
+}
+
 fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
 }
@@ -233,10 +249,10 @@ unsafe fn refresh(hwnd: HWND) {
             data.uFlags |= NIF_INFO;
             copy_text(&mut data.szInfoTitle, &title);
             copy_text(&mut data.szInfo, &body);
-            // NIIF_USER: with the app's icon (hIcon) rather than an "information" sign.
-            data.dwInfoFlags = NIIF_USER | NIIF_RESPECT_QUIET_TIME;
-            data.uFlags |= NIF_ICON;
-            data.hIcon = local.icon;
+            // NIIF_USER with NIIF_LARGE_ICON: the app's icon, large (hBalloonIcon), rather than an
+            // "information" sign or the tray's 16-pixel icon blown up.
+            data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_RESPECT_QUIET_TIME;
+            data.hBalloonIcon = local.balloon_icon;
         }
     });
     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
