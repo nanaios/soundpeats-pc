@@ -8,10 +8,10 @@ use std::path::Path;
 use eframe::egui::ColorImage;
 
 pub fn save_png(path: &Path, image: &ColorImage) -> io::Result<()> {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     // Raw scanlines: filter byte 0, then RGBA.
     let mut raw = Vec::with_capacity(h * (1 + w * 4));
-    for row in image.pixels.chunks(w) {
+    for row in image.pixels().chunks(w) {
         raw.push(0);
         for p in row {
             raw.extend_from_slice(&p.to_array());

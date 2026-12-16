@@ -69,6 +69,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([640.0, 480.0])
             // Nothing for eframe to set: the icon comes from the exe (gui/app_icon.rs).
             .with_icon(Arc::new(egui::IconData::default())),
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
     eframe::run_native(
@@ -89,6 +90,28 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+/// Drawing goes through wgpu, with DirectX 12 on Windows (`WGPU_BACKEND` chooses another).
+///
+/// The tray menu (`gui/tray_menu.rs`) is shown off screen first and then moved into place.
+/// With OpenGL (glow, up to 0.3.0) and with Vulkan the window then showed white for a few
+/// frames each time (11 of 12 openings with OpenGL, on the author's Intel Iris Xe);
+/// factorio-launcher found the same with Vulkan. With DirectX 12: 0 of 12. DirectX 12 comes with
+/// Windows 10 and later and draws in software where no GPU supports it.
+///
+/// Leaving OpenGL out also avoids wgpu's hidden helper window for it, which answered no
+/// messages and so kept the Restart Manager (the installer) from closing the app
+/// (factorio-launcher, gfx-rs/wgpu#10505).
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, wgpu::Backends};
+    let mut options = WgpuConfiguration::default();
+    if cfg!(windows)
+        && let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup
+    {
+        setup.instance_descriptor.backends = Backends::from_env().unwrap_or(Backends::DX12);
+    }
+    options
 }
 
 pub(crate) struct App {

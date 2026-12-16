@@ -20,8 +20,10 @@
 //!   drawn while visible, and only then moved into place (a shown window keeps its picture
 //!   when moved).
 //!
-//! factorio-launcher draws with wgpu, and with Vulkan the menu still flashed white after the
-//! move, which DirectX 12 fixed. This app draws with OpenGL (glow), which is neither.
+//! Even so the menu flashed white after the move when drawn with OpenGL (11 of 12 openings) or
+//! Vulkan (factorio-launcher), but not with DirectX 12, so the app draws with that (`main.rs`,
+//! `wgpu_options`). eframe 0.37 also crashed when the menu opened while the main window was
+//! hidden; 0.38 does not.
 
 use std::time::Duration;
 
